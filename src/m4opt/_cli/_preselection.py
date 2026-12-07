@@ -310,7 +310,101 @@ class _CapDist(_Dist):
     capped = True
 
 
+class _Hole(_Greedy):
+    """Hole-aware gain: ``new + beta * (new mass inside current holes)``.
+
+    Holes are the pixels of the closure (radius ``r = rho * smallest
+    candidate width``) of the covered area that are not covered. The gain is
+    not monotone (a pixel becomes a hole when its neighbours get covered), so
+    instead of lazy greedy every candidate that intersects the region where
+    holes may have changed is re-evaluated after each pick: the heap never
+    holds a stale key, the selection is the exact greedy one.
+    ``beta = overlap_weight * beta_scale``.
+    """
+
+    rho = 0.5
+    beta_scale = 1.0
+
+    def setup(self):
+        widths = [np.sqrt(len(fp)) for fl in self.fps.values() for fp in fl]
+        self.r = max(1, int(round(self.rho * min(widths)))) if widths else 1
+        self.beta = self.w * self.beta_scale
+        self.hole = np.zeros(len(self.p), bool)
+        # pixel -> candidates (CSR), candidates numbered globally
+        self.keys = [(n, i) for n, fl in self.fps.items() for i in range(len(fl))]
+        pix = np.concatenate([self.fps[n][i] for n, i in self.keys])
+        cid = np.repeat(np.arange(len(self.keys)), [len(self.fps[n][i]) for n, i in self.keys])
+        order = np.argsort(pix, kind="stable")
+        self.pix_sorted, self.cid_sorted = pix[order], cid[order]
+
+    def candidates_touching(self, region):
+        lo = np.searchsorted(self.pix_sorted, region, "left")
+        hi = np.searchsorted(self.pix_sorted, region, "right")
+        n = hi - lo
+        start = np.repeat(lo - np.cumsum(n) + n, n)
+        idx = start + np.arange(n.sum())
+        return np.unique(self.cid_sorted[idx])
+
+    def gain(self, name, i):
+        fp = self.fps[name][i]
+        p, new = self.p[fp], self.counts[fp] == 0
+        return p[new].sum() + self.beta * p[new & self.hole[fp]].sum()
+
+    def update_holes(self, fp):
+        r, morph = self.r, self.morph
+        window = morph.dilate(fp, 2 * r)
+        local = morph.dilate(fp, 4 * r)
+        cov = local[self.counts[local] > 0]
+        closed = morph.closure(cov, r)
+        inside = np.zeros(len(self.p), bool)
+        inside[closed] = True
+        self.hole[window] = inside[window] & (self.counts[window] == 0)
+        return window
+
+    def run(self, max_fields):
+        self.setup()
+        names = list(self.fps)
+        selected = {n: [] for n in names}
+        new_mass = {n: [] for n in names}
+        stamp = np.zeros(len(self.keys), dtype=np.int64)
+        heap = [(-self.gain(n, i), 0, c, n, i) for c, (n, i) in enumerate(self.keys)]
+        heapq.heapify(heap)
+        full = {n for n in names if max_fields[n] <= 0}
+        version = 0
+        while heap and len(full) < len(names):
+            neg_gain, st, c, name, i = heapq.heappop(heap)
+            if st != stamp[c] or name in full:
+                continue
+            if -neg_gain <= 0:
+                break
+            fp = self.fps[name][i]
+            selected[name].append(i)
+            new_mass[name].append(float(self.p[fp][self.counts[fp] == 0].sum()))
+            self.counts[fp] += 1
+            window = self.update_holes(fp)
+            version += 1
+            stamp[c] = -1  # never re-selected
+            for c2 in self.candidates_touching(window):
+                if stamp[c2] < 0:
+                    continue
+                n2, i2 = self.keys[c2]
+                if n2 in full:
+                    continue
+                stamp[c2] = version
+                heapq.heappush(heap, (-self.gain(n2, i2), version, c2, n2, i2))
+            if len(selected[name]) >= max_fields[name]:
+                full.add(name)
+        self.iterations = version
+        self.new_mass = new_mass
+        return selected
+
+
 VARIANTS = {
+    "hole": _Hole,
+    **{
+        f"hole{b:g}": type(f"_Hole{b:g}", (_Hole,), {"beta_scale": b})
+        for b in (2.0, 4.0)
+    },
     "old": _Old,
     "current": _Current,
     "cap": _Cap,
