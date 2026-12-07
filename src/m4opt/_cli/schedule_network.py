@@ -1,4 +1,3 @@
-import heapq
 import inspect
 import shlex
 import sys
@@ -38,6 +37,7 @@ from m4opt.utils.console import progress, status
 from m4opt.utils.numpy import clump_nonzero_inclusive, full_indices
 
 from ._types import PhysicalQuantity
+from ._preselection import coverage_diagnostics, preselect
 from .schedule import (
     invert_footprints,
     invert_footprints_to_regions,  # noqa: F401
@@ -763,6 +763,7 @@ def schedule_network(
             )
             all_footprints[mission.name] = footprints[mission.name]
 
+        preselection_diag = None
         if preselection_method == "tile":
             # use the same "tile" approach as the default `schedule`
             for mission in network:
@@ -786,120 +787,30 @@ def schedule_network(
                     n_fields[mission.name] = len(target_coords[mission.name])
         else:
             pix_prob = np.asarray(skymap_flat_full["PROB"])
-            counts = np.zeros(len(pix_prob), dtype=np.int32)
-            mask = np.zeros(len(pix_prob), dtype=bool)  # buffer used for tile erosion
-            edgeness = np.zeros(len(pix_prob), dtype=np.float32)
-            sizes = np.array([np.sqrt(len(fp)) for m in network for fp in footprints[m.name]])
-            L_ref = np.percentile(sizes, 25)
-            reach_frac = 0.25     
-            gamma = 2.0
-            rim_px = R = max(1, int(reach_frac * L_ref))
-
-            selected = {mission.name: [] for mission in network}
-
-            def tile_depth(fp, rim_px):
-                """Non linear response to the rim_frac"""
-                fp = np.asarray(fp)
-                nb = hp.get_all_neighbours(nside, fp, nest=True)
-                valid = nb >= 0
-                mask[fp] = True
-                depth = np.full(len(fp), rim_px, dtype=np.int16)
-                alive = np.ones(len(fp), dtype=bool)
-                for k in range(rim_px):
-                    inside = mask[np.where(valid, nb, 0)] & valid
-                    edge = alive & ~inside.all(axis=0)
-                    if not edge.any():
-                        break
-                    depth[edge] = k
-                    alive &= ~edge
-                    mask[fp[edge]] = False
-                mask[fp] = False
-                return depth
-
-            def sensitivity(depth, rim_px, gamma=2.67):
-                x = np.clip(depth / rim_px, 0, 1)
-                return ((1.0 - x) ** gamma).astype(np.float32)  
-
-            fps = {m.name: [np.asarray(fp) for fp in footprints[m.name]] for m in network}
-            def tile_rim(fp):
-                return min(rim_px, max(1, int(0.35 * np.sqrt(len(fp)))))
-
-            rims = {m.name: [tile_rim(fp) for fp in fps[m.name]] for m in network}
-            depths = {m.name: [tile_depth(fp, r) for fp, r in zip(fps[m.name], rims[m.name])] for m in network}
-            cand_edge = {n: [sensitivity(d, r, gamma) for d, r in zip(ds, rims[n])] for n, ds in depths.items()}
-
-            cand_union = np.zeros(len(pix_prob), bool)
-            for m in network:
-                for fp in fps[m.name]:
-                    cand_union[fp] = True
-            open_ = cand_union.copy()                    
-            near_open = np.ones(len(pix_prob), bool)   
-
-            def dilate(idx, r):
-                idx = np.asarray(idx)
-                mask[idx] = True
-                frontier, out = idx, [idx]
-                for _ in range(r):
-                    nb = hp.get_all_neighbours(nside, frontier, nest=True).ravel()
-                    nb = np.unique(nb[nb >= 0])
-                    nb = nb[~mask[nb]]
-                    if nb.size == 0:
-                        break
-                    mask[nb] = True
-                    out.append(nb)
-                    frontier = nb
-                res = np.concatenate(out)
-                mask[res] = False
-                return res
-
-            def update_gap_state(fp_sel):
-                open_[fp_sel] = False
-                region = dilate(fp_sel, R)               
-                near_open[region] = False
-                S = dilate(fp_sel, 2 * R)
-                O = S[open_[S]]
-                if O.size:
-                    near_open[dilate(O, R)] = True      
-
-            def marginal_gain(name, i):
-                fp = fps[name][i]
-                p, old = pix_prob[fp], counts[fp] > 0
-                fo = fp[old]
-                bonus = (p[old] * edgeness[fo] * near_open[fo]).sum()
-                return p[~old].sum() + overlap_weight * bonus
-
-            heap = []
-            for mission in network:
-                for i in range(len(fps[mission.name])):
-                    heapq.heappush(heap, (-marginal_gain(mission.name, i), mission.name, i))   # NEW
-
-            n_covered_version = 0
-            gain_version = {}
-            full = set()
-
-            while heap and len(full) < len(network):
-                neg_gain, name, i = heapq.heappop(heap)
-                if name in full:
-                    continue
-                if gain_version.get((name, i), -1) != n_covered_version:
-                    gain_version[(name, i)] = n_covered_version
-                    heapq.heappush(heap, (-marginal_gain(name, i), name, i))
-                    continue
-                if -neg_gain <= 0:
-                    break
-                selected[name].append(i)
-                fp_sel = fps[name][i]
-                e = cand_edge[name][i]
-                edgeness[fp_sel] = np.where(
-                    counts[fp_sel] == 0, e, np.minimum(edgeness[fp_sel], e)
-                )
-                counts[fp_sel] += 1
-                update_gap_state(fp_sel)
-                n_covered_version += 1
-                if len(selected[name]) >= params[name].max_fields:
-                    full.add(name)
+            fps = {
+                m.name: [np.asarray(fp) for fp in footprints[m.name]] for m in network
+            }
+            selected, presel_info = preselect(
+                pix_prob,
+                fps,
+                {m.name: params[m.name].max_fields for m in network},
+                nside,
+                overlap_weight,
+            )
+            # Holes: closure of the covered area minus the covered area, with a
+            # radius of half the width of the smallest candidate field.
+            widths = [np.sqrt(len(fp)) for fl in fps.values() for fp in fl]
+            hole_radius_px = max(1, int(round(0.5 * min(widths)))) if widths else 1
+            preselection_diag = coverage_diagnostics(
+                pix_prob, fps, selected, nside, hole_radius_px, presel_info["new_mass"]
+            )
+            preselection_diag["hole_radius_px"] = hole_radius_px
+            preselection_diag["runtime_s"] = presel_info["runtime_s"]
             print(
-                f"Found best fields after {n_covered_version} iterations, covering {np.count_nonzero(counts)} pixels"
+                f"Found best fields after {presel_info['iterations']} iterations, "
+                f"covering probability {preselection_diag['p_union']:.4f}; "
+                f"holes: reachable {preselection_diag['hole_mass_reachable']:.4f}, "
+                f"structural {preselection_diag['hole_mass_structural']:.4f}"
             )
             for mission in network:
                 good = np.array(sorted(selected[mission.name]), dtype=int)
@@ -1281,6 +1192,8 @@ def schedule_network(
                 )
 
             for mission_name, table in tables.items():
+                if preselection_diag is not None:
+                    table.meta["preselection"] = preselection_diag
                 table.write(
                     f"{schedule}_{mission_name}.ecsv",
                     format="ascii.ecsv",

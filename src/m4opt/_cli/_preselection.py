@@ -1,0 +1,323 @@
+"""Joint greedy preselection of candidate fields for ``schedule-network``.
+
+The functions here only see HEALPix pixel indices (NESTED ordering) and
+pixel probabilities, so they can be benchmarked without building missions
+(see ``benchmarks/overlap``).
+"""
+
+import heapq
+import time
+
+import healpy as hp
+import numpy as np
+
+__all__ = ["coverage_diagnostics", "preselect", "VARIANTS"]
+
+
+class _Morphology:
+    """Pixel-graph morphology on a NESTED HEALPix grid (8-neighbourhood)."""
+
+    def __init__(self, nside, npix):
+        self.nside = nside
+        self.mask = np.zeros(npix, dtype=bool)  # scratch, all False between calls
+
+    def neighbours(self, idx):
+        nb = hp.get_all_neighbours(self.nside, idx, nest=True)
+        return nb
+
+    def dilate(self, idx, r):
+        """Pixels within ``r`` steps of ``idx`` (including ``idx``)."""
+        idx = np.unique(np.asarray(idx, dtype=np.int64))
+        mask = self.mask
+        mask[idx] = True
+        frontier, out = idx, [idx]
+        for _ in range(r):
+            if frontier.size == 0:
+                break
+            nb = self.neighbours(frontier).ravel()
+            nb = np.unique(nb[nb >= 0])
+            nb = nb[~mask[nb]]
+            if nb.size == 0:
+                break
+            mask[nb] = True
+            out.append(nb)
+            frontier = nb
+        res = np.concatenate(out)
+        mask[res] = False
+        return res
+
+    def closure(self, idx, r):
+        """Morphological closing (dilation then erosion, radius ``r``)."""
+        idx = np.unique(np.asarray(idx, dtype=np.int64))
+        if r <= 0 or idx.size == 0:
+            return idx
+        dil = self.dilate(idx, r)
+        mask = self.mask
+        mask[dil] = True
+        nb = self.neighbours(dil).ravel()
+        nb = np.unique(nb[nb >= 0])
+        shell = nb[~mask[nb]]  # pixels at distance 1 outside the dilation
+        mask[dil] = False
+        if shell.size == 0:
+            return dil
+        # Erosion by r removes the pixels within r steps of the complement.
+        removed = self.dilate(shell, r - 1)
+        mask[removed] = True
+        res = dil[~mask[dil]]
+        mask[removed] = False
+        return res
+
+    def depth(self, fp, rim_px):
+        """Erosion depth of each pixel of ``fp``, capped at ``rim_px``."""
+        mask = self.mask
+        nb = self.neighbours(fp)
+        valid = nb >= 0
+        mask[fp] = True
+        depth = np.full(len(fp), rim_px, dtype=np.int16)
+        alive = np.ones(len(fp), dtype=bool)
+        for k in range(rim_px):
+            inside = mask[np.where(valid, nb, 0)] & valid
+            edge = alive & ~inside.all(axis=0)
+            if not edge.any():
+                break
+            depth[edge] = k
+            alive &= ~edge
+            mask[fp[edge]] = False
+        mask[fp] = False
+        return depth
+
+
+class _Greedy:
+    """Lazy-greedy selection with a pluggable gain.
+
+    Subclasses define :meth:`gain` and optionally :meth:`on_select`. The gain
+    of a candidate must never increase when tiles are added, so that a stale
+    heap key is always an upper bound (exact lazy greedy).
+    """
+
+    def __init__(self, pix_prob, fps, nside, overlap_weight):
+        self.p = np.asarray(pix_prob, dtype=float)
+        self.fps = fps
+        self.w = overlap_weight
+        self.morph = _Morphology(nside, len(self.p))
+        self.counts = np.zeros(len(self.p), dtype=np.int32)
+
+    def setup(self):
+        pass
+
+    def gain(self, name, i):
+        raise NotImplementedError
+
+    def on_select(self, name, i):
+        pass
+
+    def run(self, max_fields):
+        self.setup()
+        names = list(self.fps)
+        selected = {n: [] for n in names}
+        new_mass = {n: [] for n in names}
+        heap = []
+        for name in names:
+            for i in range(len(self.fps[name])):
+                heapq.heappush(heap, (-self.gain(name, i), name, i))
+        version = 0
+        gain_version = {}
+        full = {n for n in names if max_fields[n] <= 0}
+        while heap and len(full) < len(names):
+            neg_gain, name, i = heapq.heappop(heap)
+            if name in full:
+                continue
+            if gain_version.get((name, i), -1) != version:
+                gain_version[(name, i)] = version
+                heapq.heappush(heap, (-self.gain(name, i), name, i))
+                continue
+            if -neg_gain <= 0:
+                break
+            fp = self.fps[name][i]
+            selected[name].append(i)
+            new_mass[name].append(float(self.p[fp][self.counts[fp] == 0].sum()))
+            self.on_select(name, i)
+            self.counts[fp] += 1
+            version += 1
+            if len(selected[name]) >= max_fields[name]:
+                full.add(name)
+        self.iterations = version
+        self.new_mass = new_mass
+        return selected
+
+
+class _Old(_Greedy):
+    """Plain recount: ``new + w * covered``."""
+
+    def gain(self, name, i):
+        fp = self.fps[name][i]
+        p, old = self.p[fp], self.counts[fp] > 0
+        return p[~old].sum() + self.w * p[old].sum()
+
+
+class _Current(_Greedy):
+    """Gap-aware edge recount (``edgeness * near_open``), commit c9721d5."""
+
+    reach_frac = 0.25
+    gamma = 2.0
+
+    def setup(self):
+        fps, morph = self.fps, self.morph
+        n = len(self.p)
+        self.edgeness = np.zeros(n, dtype=np.float32)
+        sizes = np.array([np.sqrt(len(fp)) for fl in fps.values() for fp in fl])
+        L_ref = np.percentile(sizes, 25)
+        self.rim_px = self.R = max(1, int(self.reach_frac * L_ref))
+
+        def tile_rim(fp):
+            return min(self.rim_px, max(1, int(0.35 * np.sqrt(len(fp)))))
+
+        def sensitivity(depth, rim_px, gamma):
+            x = np.clip(depth / rim_px, 0, 1)
+            return ((1.0 - x) ** gamma).astype(np.float32)
+
+        self.cand_edge = {}
+        for name, fl in fps.items():
+            rims = [tile_rim(fp) for fp in fl]
+            self.cand_edge[name] = [
+                sensitivity(morph.depth(fp, r), r, self.gamma)
+                for fp, r in zip(fl, rims)
+            ]
+        cand_union = np.zeros(n, bool)
+        for fl in fps.values():
+            for fp in fl:
+                cand_union[fp] = True
+        self.open_ = cand_union
+        self.near_open = np.ones(n, bool)
+
+    def gain(self, name, i):
+        fp = self.fps[name][i]
+        p, old = self.p[fp], self.counts[fp] > 0
+        fo = fp[old]
+        bonus = (p[old] * self.edgeness[fo] * self.near_open[fo]).sum()
+        return p[~old].sum() + self.w * bonus
+
+    def on_select(self, name, i):
+        fp = self.fps[name][i]
+        e = self.cand_edge[name][i]
+        self.edgeness[fp] = np.where(
+            self.counts[fp] == 0, e, np.minimum(self.edgeness[fp], e)
+        )
+        R, morph = self.R, self.morph
+        self.open_[fp] = False
+        self.near_open[morph.dilate(fp, R)] = False
+        S = morph.dilate(fp, 2 * R)
+        O = S[self.open_[S]]
+        if O.size:
+            self.near_open[morph.dilate(O, R)] = True
+
+
+VARIANTS = {"old": _Old, "current": _Current}
+
+
+def preselect(pix_prob, fps, max_fields, nside, overlap_weight, variant="current"):
+    """Jointly preselect candidate fields of several missions.
+
+    Parameters
+    ----------
+    pix_prob : array
+        Probability of each NESTED HEALPix pixel.
+    fps : dict
+        Mission name -> list of footprints (arrays of pixel indices).
+    max_fields : dict
+        Mission name -> maximum number of fields to preselect.
+    nside : int
+        HEALPix resolution of ``pix_prob``.
+    overlap_weight : float
+        Weight of the overlap term, between 0 and 1.
+    variant : str
+        Gain definition, a key of ``VARIANTS``.
+
+    Returns
+    -------
+    selected : dict
+        Mission name -> sorted list of selected candidate indices.
+    info : dict
+        Iterations, runtime, and new probability brought by each pick.
+    """
+    t0 = time.perf_counter()
+    greedy = VARIANTS[variant](pix_prob, fps, nside, overlap_weight)
+    selected = greedy.run(max_fields)
+    info = {
+        "iterations": greedy.iterations,
+        "runtime_s": time.perf_counter() - t0,
+        "new_mass": greedy.new_mass,
+        "order": {n: list(s) for n, s in selected.items()},
+    }
+    return {n: sorted(s) for n, s in selected.items()}, info
+
+
+def coverage_diagnostics(pix_prob, fps, selected, nside, radius_px, new_mass=None):
+    """Coverage and hole diagnostics of a preselection.
+
+    Holes are the pixels of the morphological closure (radius ``radius_px``)
+    of the covered area that are not covered. They are split into reachable
+    holes (inside the union of all candidates) and structural ones.
+
+    Parameters
+    ----------
+    pix_prob : array
+        Probability of each NESTED HEALPix pixel.
+    fps : dict
+        Mission name -> list of candidate footprints.
+    selected : dict
+        Mission name -> selected candidate indices.
+    nside : int
+        HEALPix resolution.
+    radius_px : int
+        Closure radius in pixels.
+    new_mass : dict, optional
+        Mission name -> new probability of each pick, in selection order. When
+        given, reachable holes are split into holes that some unselected
+        candidate could fill with more new probability than the weakest pick
+        of its mission (``hole_mass_worth``) and the rest.
+
+    Returns
+    -------
+    dict
+        Probability masses and pixel counts.
+    """
+    p = np.asarray(pix_prob, dtype=float)
+    n = len(p)
+    counts = np.zeros(n, dtype=np.int32)
+    cand_union = np.zeros(n, bool)
+    for name, fl in fps.items():
+        for fp in fl:
+            cand_union[fp] = True
+        for i in selected[name]:
+            counts[fl[i]] += 1
+    covered = counts > 0
+    morph = _Morphology(nside, n)
+    closed = morph.closure(np.flatnonzero(covered), radius_px)
+    hole = np.zeros(n, bool)
+    hole[closed] = True
+    hole &= ~covered
+    reach = hole & cand_union
+    out = {
+        "p_union": float(p[covered].sum()),
+        "p_redundant": float((p * np.maximum(counts - 1, 0)).sum()),
+        "hole_mass_reachable": float(p[reach].sum()),
+        "hole_mass_structural": float(p[hole & ~cand_union].sum()),
+        "hole_npix_reachable": int(reach.sum()),
+        "hole_npix_structural": int((hole & ~cand_union).sum()),
+        "n_selected": {k: len(v) for k, v in selected.items()},
+    }
+    if new_mass is not None:
+        worth = np.zeros(n, bool)
+        for name, fl in fps.items():
+            if not new_mass[name]:
+                continue
+            threshold = min(new_mass[name])
+            chosen = set(selected[name])
+            for i, fp in enumerate(fl):
+                if i in chosen or not reach[fp].any():
+                    continue
+                if p[fp][~covered[fp]].sum() >= threshold:
+                    worth[fp[reach[fp]]] = True
+        out["hole_mass_worth"] = float(p[worth].sum())
+    return out
