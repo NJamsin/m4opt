@@ -60,8 +60,9 @@ class _Morphology:
         mask[dil] = False
         if shell.size == 0:
             return dil
-        # Erosion by r removes the pixels within r steps of the complement.
-        removed = self.dilate(shell, r - 1)
+        # Erosion by r removes the pixels within r steps of the complement,
+        # i.e. within r steps of its shell.
+        removed = self.dilate(shell, r)
         mask[removed] = True
         res = dil[~mask[dil]]
         mask[removed] = False
