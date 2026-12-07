@@ -274,12 +274,11 @@ def schedule(
 
     # Successive visits cycle through the requested bandpasses, so that
     # --bandpass g --bandpass r over three visits gives g, r, g.
-    visit_bandpasses = [
-        bandpass[i % len(bandpass)] if bandpass else None for i in range(visits)
-    ]
-    visit_exptime_min_s = u.Quantity(
-        [exptime_min[i % len(exptime_min)] for i in range(visits)]
-    ).to_value(u.s)
+    if bandpass:
+        visit_bandpasses = np.resize(bandpass, visits)
+    else:
+        visit_bandpasses = np.full(visits, None)
+    visit_exptime_min_s = np.resize(u.Quantity(exptime_min).to_value(u.s), visits)
     if adaptive_exptime and bandpass is not None and len(bandpass) > 1:
         raise NotImplementedError(
             "A variable exposure time is not supported with more than one bandpass."
@@ -598,12 +597,10 @@ def schedule(
                 # the constraint away for any pair that is not.
                 both_observed = field_vars[slew_i] + field_vars[slew_j] - 1
                 if adaptive_exptime:
-                    rhs = (
+                    rhs = rhs_within = (
                         0.5 * (exptime_field_vars[slew_i] + exptime_field_vars[slew_j])
                         + slew_time_s * both_observed
                     )
-                    rhs_within = rhs
-                    rhs_after = rhs
                 else:
                     # Two observations also clear each other by the slew itself.
                     def _spacing(exptimes):
@@ -612,7 +609,6 @@ def schedule(
                         ) * both_observed[np.newaxis, :]
 
                     rhs = rhs_within = _spacing(visit_exptime_min_s)
-                    rhs_after = _spacing(mean_consecutive_exptime_s)
 
                 if any(filter_changes):
                     # Every field is visited for the kth time before any field
@@ -621,10 +617,15 @@ def schedule(
                     # ordering also makes the absolute value redundant across
                     # visits, leaving it only within one.
                     exchange_s = mission.filter_exchange_time.to_value(u.s)
-                    gap = (
-                        rhs_after
+                    window_s = obstimes_s[-1]
+                    physical_after = (
+                        slew_time_s[np.newaxis, :]
+                        + mean_consecutive_exptime_s[:, np.newaxis]
                         + exchange_s * np.asarray(filter_changes)[:, np.newaxis]
                     )
+                    gap = (physical_after + window_s) * both_observed[
+                        np.newaxis, :
+                    ] - window_s
                     within_visit = (
                         time_field_visit_vars[slew_i, :]
                         - time_field_visit_vars[slew_j, :]
