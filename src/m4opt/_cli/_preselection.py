@@ -399,11 +399,93 @@ class _Hole(_Greedy):
         return selected
 
 
+class _HoleCreate(_Hole):
+    """``hole`` minus the probability of the holes the tile would create.
+
+    ``gain = new + beta * (new mass in holes - mass of new holes)``, the first
+    order change of ln S. ``new + beta * new_in_holes`` is an upper bound of
+    the gain, kept exact in the heap as in :class:`_Hole`; the penalty (one
+    local closure) is only computed for candidates whose bound exceeds the
+    best exact gain found so far for the current pick.
+    """
+
+    def exact(self, name, i):
+        fp = self.fps[name][i]
+        r, morph = self.r, self.morph
+        window = morph.dilate(fp, 2 * r)
+        local = morph.dilate(fp, 4 * r)
+        cov = np.union1d(local[self.counts[local] > 0], fp)
+        closed = morph.closure(cov, r)
+        mask = morph.mask
+        mask[closed] = True
+        w_in = window[mask[window]]
+        mask[closed] = False
+        mask[fp] = True
+        created = w_in[(self.counts[w_in] == 0) & ~mask[w_in] & ~self.hole[w_in]]
+        mask[fp] = False
+        return self.gain(name, i) - self.beta * self.p[created].sum()
+
+    def run(self, max_fields):
+        self.setup()
+        names = list(self.fps)
+        selected = {n: [] for n in names}
+        new_mass = {n: [] for n in names}
+        stamp = np.zeros(len(self.keys), dtype=np.int64)
+        heap = [(-self.gain(n, i), 0, c) for c, (n, i) in enumerate(self.keys)]
+        heapq.heapify(heap)
+        full = {n for n in names if max_fields[n] <= 0}
+        version = 0
+        self.n_exact = 0
+        while heap and len(full) < len(names):
+            best, best_c, popped = -np.inf, None, []
+            while heap:
+                neg_bound, st, c = heap[0]
+                if st != stamp[c] or self.keys[c][0] in full:
+                    heapq.heappop(heap)
+                    continue
+                if -neg_bound <= best:
+                    break
+                heapq.heappop(heap)
+                popped.append((neg_bound, st, c))
+                g = self.exact(*self.keys[c])
+                self.n_exact += 1
+                if g > best:
+                    best, best_c = g, c
+            if best_c is None or best <= 0:
+                break
+            for item in popped:
+                if item[2] != best_c:
+                    heapq.heappush(heap, item)
+            name, i = self.keys[best_c]
+            fp = self.fps[name][i]
+            selected[name].append(i)
+            new_mass[name].append(float(self.p[fp][self.counts[fp] == 0].sum()))
+            self.counts[fp] += 1
+            window = self.update_holes(fp)
+            version += 1
+            stamp[best_c] = -1
+            for c2 in self.candidates_touching(window):
+                if stamp[c2] < 0 or self.keys[c2][0] in full:
+                    continue
+                stamp[c2] = version
+                heapq.heappush(heap, (-self.gain(*self.keys[c2]), version, c2))
+            if len(selected[name]) >= max_fields[name]:
+                full.add(name)
+        self.iterations = version
+        self.new_mass = new_mass
+        return selected
+
+
 VARIANTS = {
+    "holec": _HoleCreate,
     "hole": _Hole,
     **{
         f"hole{b:g}": type(f"_Hole{b:g}", (_Hole,), {"beta_scale": b})
         for b in (2.0, 4.0)
+    },
+    **{
+        f"holer{rho:g}": type(f"_HoleR{rho:g}", (_Hole,), {"rho": rho})
+        for rho in (0.25, 0.75, 1.0)
     },
     "old": _Old,
     "current": _Current,
