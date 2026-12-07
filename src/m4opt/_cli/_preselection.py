@@ -213,7 +213,106 @@ class _Current(_Greedy):
             self.near_open[morph.dilate(O, R)] = True
 
 
-VARIANTS = {"old": _Old, "current": _Current}
+class _Cap(_Old):
+    """Recount capped by the new mass: ``new + w * min(covered, new)``.
+
+    A fully stacked tile (new = 0) is worth 0, whatever the tile sizes; a tile
+    that fills a hole is worth at most ``(1 + w) * new``. Both terms only
+    decrease when tiles are added, so the gain stays monotone.
+    """
+
+    def gain(self, name, i):
+        fp = self.fps[name][i]
+        p, old = self.p[fp], self.counts[fp] > 0
+        new = p[~old].sum()
+        return new + self.w * min(p[old].sum(), new)
+
+
+class _CapCurrent(_Current):
+    """Gap-aware edge bonus of ``current``, capped by the new mass."""
+
+    def gain(self, name, i):
+        fp = self.fps[name][i]
+        p, old = self.p[fp], self.counts[fp] > 0
+        fo = fp[old]
+        bonus = (p[old] * self.edgeness[fo] * self.near_open[fo]).sum()
+        new = p[~old].sum()
+        return new + self.w * min(bonus, new)
+
+
+class _Dist(_Greedy):
+    """Recount weighted by the distance to the nearest open pixel.
+
+    ``open`` = candidate union minus covered pixels (only shrinks), ``d`` =
+    steps from a covered pixel to the nearest open pixel, weight
+    ``max(0, 1 - (d - 1) / R) ** gamma``; ``d`` only grows, so the gain is
+    monotone. ``R = reach_frac * L_ref`` with ``L_ref`` the 25th percentile
+    of the candidate widths in pixels.
+    """
+
+    reach_frac = 0.5
+    gamma = 1.0
+    capped = False
+
+    def setup(self):
+        n = len(self.p)
+        widths = np.array([np.sqrt(len(fp)) for fl in self.fps.values() for fp in fl])
+        self.R = max(1, int(round(self.reach_frac * np.percentile(widths, 25))))
+        self.open_ = np.zeros(n, bool)
+        for fl in self.fps.values():
+            for fp in fl:
+                self.open_[fp] = True
+        self.weight = np.ones(n, dtype=np.float32)  # only read on covered pixels
+
+    def gain(self, name, i):
+        fp = self.fps[name][i]
+        p, old = self.p[fp], self.counts[fp] > 0
+        new = p[~old].sum()
+        bonus = (p[old] * self.weight[fp[old]]).sum()
+        if self.capped:
+            bonus = min(bonus, new)
+        return new + self.w * bonus
+
+    def on_select(self, name, i):
+        fp = self.fps[name][i]
+        R, morph, mask = self.R, self.morph, self.morph.mask
+        self.open_[fp] = False
+        region = morph.dilate(fp, R + 1)
+        S = morph.dilate(fp, 2 * R + 1)
+        O = S[self.open_[S]]
+        d = np.full(len(self.p), R + 1, dtype=np.int16)  # scratch on region only
+        if O.size:
+            mask[O] = True
+            frontier, k = O, 0
+            seen = [O]
+            while frontier.size and k < R:
+                k += 1
+                nb = morph.neighbours(frontier).ravel()
+                nb = np.unique(nb[nb >= 0])
+                nb = nb[~mask[nb]]
+                mask[nb] = True
+                seen.append(nb)
+                d[nb] = k
+                frontier = nb
+            mask[np.concatenate(seen)] = False
+        x = np.clip((d[region] - 1) / R, 0, 1)
+        w = ((1 - x) ** self.gamma).astype(np.float32)
+        w[d[region] > R] = 0
+        self.weight[region] = np.minimum(self.weight[region], w)
+
+
+class _CapDist(_Dist):
+    capped = True
+
+
+VARIANTS = {
+    "old": _Old,
+    "current": _Current,
+    "cap": _Cap,
+    "capcur": _CapCurrent,
+    "dist": _Dist,
+    "capdist": _CapDist,
+}
 
 
 def preselect(pix_prob, fps, max_fields, nside, overlap_weight, variant="current"):
