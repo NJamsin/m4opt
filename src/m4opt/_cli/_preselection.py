@@ -20,6 +20,14 @@ class _Morphology:
     def __init__(self, nside, npix):
         self.nside = nside
         self.mask = np.zeros(npix, dtype=bool)  # scratch, all False between calls
+        self.mark = np.zeros(npix, dtype=np.int32)  # scratch for dedup
+
+    def unique(self, idx):
+        """Distinct values of ``idx`` (unordered), in O(n) without sorting."""
+        idx = np.asarray(idx, dtype=np.int64)
+        pos = np.arange(len(idx), dtype=np.int32)
+        self.mark[idx] = pos
+        return idx[self.mark[idx] == pos]
 
     def neighbours(self, idx):
         nb = hp.get_all_neighbours(self.nside, idx, nest=True)
@@ -27,7 +35,7 @@ class _Morphology:
 
     def dilate(self, idx, r):
         """Pixels within ``r`` steps of ``idx`` (including ``idx``)."""
-        idx = np.unique(np.asarray(idx, dtype=np.int64))
+        idx = self.unique(idx)
         mask = self.mask
         mask[idx] = True
         frontier, out = idx, [idx]
@@ -35,10 +43,11 @@ class _Morphology:
             if frontier.size == 0:
                 break
             nb = self.neighbours(frontier).ravel()
-            nb = np.unique(nb[nb >= 0])
+            nb = nb[nb >= 0]
             nb = nb[~mask[nb]]
             if nb.size == 0:
                 break
+            nb = self.unique(nb)
             mask[nb] = True
             out.append(nb)
             frontier = nb
@@ -48,15 +57,15 @@ class _Morphology:
 
     def closure(self, idx, r):
         """Morphological closing (dilation then erosion, radius ``r``)."""
-        idx = np.unique(np.asarray(idx, dtype=np.int64))
+        idx = self.unique(idx)
         if r <= 0 or idx.size == 0:
             return idx
         dil = self.dilate(idx, r)
         mask = self.mask
         mask[dil] = True
         nb = self.neighbours(dil).ravel()
-        nb = np.unique(nb[nb >= 0])
-        shell = nb[~mask[nb]]  # pixels at distance 1 outside the dilation
+        nb = nb[nb >= 0]
+        shell = self.unique(nb[~mask[nb]])  # pixels at distance 1 outside
         mask[dil] = False
         if shell.size == 0:
             return dil
@@ -436,6 +445,10 @@ class _HoleCreate(_Hole):
         full = {n for n in names if max_fields[n] <= 0}
         version = 0
         self.n_exact = 0
+        # exact(c) only depends on counts and holes within dilate(fp_c, 4r);
+        # a pick changes them within dilate(fp, 2r), so it invalidates the
+        # candidates that touch dilate(fp, 6r).
+        cache = {}
         while heap and len(full) < len(names):
             best, best_c, popped = -np.inf, None, []
             while heap:
@@ -447,8 +460,10 @@ class _HoleCreate(_Hole):
                     break
                 heapq.heappop(heap)
                 popped.append((neg_bound, st, c))
-                g = self.exact(*self.keys[c])
-                self.n_exact += 1
+                g = cache.get(c)
+                if g is None:
+                    g = cache[c] = self.exact(*self.keys[c])
+                    self.n_exact += 1
                 if g > best:
                     best, best_c = g, c
             if best_c is None or best <= 0:
@@ -464,6 +479,8 @@ class _HoleCreate(_Hole):
             window = self.update_holes(fp)
             version += 1
             stamp[best_c] = -1
+            for c2 in self.candidates_touching(self.morph.dilate(fp, 6 * self.r)):
+                cache.pop(c2, None)
             for c2 in self.candidates_touching(window):
                 if stamp[c2] < 0 or self.keys[c2][0] in full:
                     continue
