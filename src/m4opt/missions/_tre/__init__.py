@@ -16,7 +16,7 @@ from ...constraints import (
 )
 from ...dynamics import EigenAxisSlew
 from ...observer import EarthFixedObserverLocation
-from ...synphot import Detector, bandpass_from_svo
+from ...synphot import Detector
 from ...synphot.background import SkyBackground, ZodiacalBackground
 from .._core import Mission
 from .data.clear import tre_clear
@@ -58,13 +58,13 @@ tre = Mission(
     slew=EigenAxisSlew(  # check the values because I am not sure they are correct
         max_angular_velocity=60 * u.deg / u.s,
         max_angular_acceleration=120 * u.deg / u.s**2,
-        settling_time=10 * u.s,  # to include readout
+        settling_time=7 * u.s,  # to include readout
     ),
     detector=Detector(
         area=np.pi * np.square(0.5 * 18 * u.cm),
-        plate_scale=(3.7128 * u.arcsec) ** 2,
-        read_noise=11,
-        dark_noise=0.05 * u.Hz,
+        plate_scale=(4.15 * u.deg / 4096) ** 2, # computed from the registered FOV considering the camera resolution
+        read_noise=4.13,
+        dark_noise=1.97 * u.Hz,
         gain=1,
         background=SkyBackground.high() + ZodiacalBackground(),
         bandpasses={"tre_clear": tre_clear},

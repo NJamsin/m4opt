@@ -49,6 +49,37 @@ Implementation of a multiple missions scheduler using a network class.
 Work in progress
 """
 
+# Helper functions to cut a skymap to a given credible level or surface area
+def cut_skymap_cl(skymap, cl=0.9):
+    """Keep only the pixels inside the `cl` credible region."""
+    prob = np.asarray(skymap["PROB"])
+    cl = u.Quantity(cl).to_value(u.dimensionless_unscaled)
+
+    sorted_indices = np.argsort(prob)[::-1]
+    cumulative_prob = np.cumsum(prob[sorted_indices])
+    cutoff_index = np.searchsorted(cumulative_prob, cl)
+    keep = sorted_indices[:cutoff_index + 1]
+
+    limited_prob = np.zeros_like(prob)
+    limited_prob[keep] = prob[keep]
+
+    out = skymap.copy()
+    out["PROB"][:] = limited_prob
+    return out, keep
+
+def cut_skymap_surf(skymap, surf):
+    """Keep only the highest-probability pixels covering `surf` (solid angle)."""
+    prob = np.asarray(skymap["PROB"])
+    pixel_area = 4 * np.pi * u.sr / len(prob)
+    n_keep = int((surf / pixel_area).to_value(u.dimensionless_unscaled))
+    keep = np.argsort(prob)[::-1][:n_keep]
+
+    limited_prob = np.zeros_like(prob)
+    limited_prob[keep] = prob[keep]
+
+    out = skymap.copy()
+    out["PROB"][:] = limited_prob  
+    return out, keep
 
 # Helper class/functions to have different configurations for each mission of the netwrok
 class PerMission:
@@ -459,6 +490,21 @@ def schedule_network(
             help="Weight for the overlap term in the objective function. 0=no overlap, 1=recount each pixel when preselecting the most probable fields",
         ),
     ] = 1,
+    prob_objective: Annotated[
+        float | None,
+        typer.Option(
+            "--prob-objective",
+            min=0, max=1,
+            help="Maximize probability up to this fraction",
+        ),
+    ] = None,
+    area_objective: Annotated[
+        PhysicalQuantity[u.physical.solid_angle] | None,
+        typer.Option(
+            "--area-objective",
+            help="Maximize area up to this solid angle, e.g. '100 deg2'",
+        ),
+    ] = None,
     timelimit: Annotated[
         PhysicalQuantity[u.physical.time],
         typer.Option(
@@ -603,6 +649,14 @@ def schedule_network(
         else:
             # Convert the user-supplied time to ISO/UTC so that it is consistent with the rest of the code
             event_time = Time(event_time, format="iso", scale="utc")
+        if prob_objective is not None and area_objective is not None:
+            raise UsageError(
+                "Only one of --prob-objective or --area-objective can be specified."
+            )
+        elif prob_objective is not None:
+            skymap_flat, _ = cut_skymap_cl(skymap_flat, cl=prob_objective)
+        elif area_objective is not None:
+            skymap_flat, _ = cut_skymap_surf(skymap_flat, surf=area_objective)
 
     with status("propagating orbit"):
         observer_locations = {}
@@ -735,44 +789,89 @@ def schedule_network(
             counts = np.zeros(len(pix_prob), dtype=np.int32)
             mask = np.zeros(len(pix_prob), dtype=bool)  # buffer used for tile erosion
             edgeness = np.zeros(len(pix_prob), dtype=np.float32)
+            sizes = np.array([np.sqrt(len(fp)) for m in network for fp in footprints[m.name]])
+            L_ref = np.percentile(sizes, 25)
+            reach_frac = 0.25     
+            gamma = 2.0
+            rim_px = R = max(1, int(reach_frac * L_ref))
 
             selected = {mission.name: [] for mission in network}
 
-            def tile_edgeness(fp, rim_frac):
-                """Trim the edges of a tile to allow for a smart(er) overlap weight"""
+            def tile_depth(fp, rim_px):
+                """Non linear response to the rim_frac"""
                 fp = np.asarray(fp)
-                rim_px = max(
-                    1, int(rim_frac * np.sqrt(len(fp)))
-                )  # scale acordingly to the used mission & skymap
-                nb = hp.get_all_neighbours(
-                    nside, fp, nest=True
-                )  # focus on neighboring pixels: try to fill the gaps
+                nb = hp.get_all_neighbours(nside, fp, nest=True)
                 valid = nb >= 0
                 mask[fp] = True
                 depth = np.full(len(fp), rim_px, dtype=np.int16)
                 alive = np.ones(len(fp), dtype=bool)
                 for k in range(rim_px):
                     inside = mask[np.where(valid, nb, 0)] & valid
-                    edge = alive & ~inside.all(axis=0)  # a un voisin hors tuile
+                    edge = alive & ~inside.all(axis=0)
                     if not edge.any():
                         break
                     depth[edge] = k
                     alive &= ~edge
-                    mask[fp[edge]] = False  # on rogne une couche
+                    mask[fp[edge]] = False
                 mask[fp] = False
-                return np.clip(1 - depth / rim_px, 0, 1).astype(np.float32)
+                return depth
 
-            def marginal_gain(fp):
-                fp = np.asarray(fp)
+            def sensitivity(depth, rim_px, gamma=2.67):
+                x = np.clip(depth / rim_px, 0, 1)
+                return ((1.0 - x) ** gamma).astype(np.float32)  
+
+            fps = {m.name: [np.asarray(fp) for fp in footprints[m.name]] for m in network}
+            def tile_rim(fp):
+                return min(rim_px, max(1, int(0.35 * np.sqrt(len(fp)))))
+
+            rims = {m.name: [tile_rim(fp) for fp in fps[m.name]] for m in network}
+            depths = {m.name: [tile_depth(fp, r) for fp, r in zip(fps[m.name], rims[m.name])] for m in network}
+            cand_edge = {n: [sensitivity(d, r, gamma) for d, r in zip(ds, rims[n])] for n, ds in depths.items()}
+
+            cand_union = np.zeros(len(pix_prob), bool)
+            for m in network:
+                for fp in fps[m.name]:
+                    cand_union[fp] = True
+            open_ = cand_union.copy()                    
+            near_open = np.ones(len(pix_prob), bool)   
+
+            def dilate(idx, r):
+                idx = np.asarray(idx)
+                mask[idx] = True
+                frontier, out = idx, [idx]
+                for _ in range(r):
+                    nb = hp.get_all_neighbours(nside, frontier, nest=True).ravel()
+                    nb = np.unique(nb[nb >= 0])
+                    nb = nb[~mask[nb]]
+                    if nb.size == 0:
+                        break
+                    mask[nb] = True
+                    out.append(nb)
+                    frontier = nb
+                res = np.concatenate(out)
+                mask[res] = False
+                return res
+
+            def update_gap_state(fp_sel):
+                open_[fp_sel] = False
+                region = dilate(fp_sel, R)               
+                near_open[region] = False
+                S = dilate(fp_sel, 2 * R)
+                O = S[open_[S]]
+                if O.size:
+                    near_open[dilate(O, R)] = True      
+
+            def marginal_gain(name, i):
+                fp = fps[name][i]
                 p, old = pix_prob[fp], counts[fp] > 0
-                return (
-                    p[~old].sum() + overlap_weight * (p[old] * edgeness[fp[old]]).sum()
-                )
+                fo = fp[old]
+                bonus = (p[old] * edgeness[fo] * near_open[fo]).sum()
+                return p[~old].sum() + overlap_weight * bonus
 
             heap = []
             for mission in network:
-                for i, fp in enumerate(footprints[mission.name]):
-                    heapq.heappush(heap, (-marginal_gain(fp), mission.name, i))
+                for i in range(len(fps[mission.name])):
+                    heapq.heappush(heap, (-marginal_gain(mission.name, i), mission.name, i))   # NEW
 
             n_covered_version = 0
             gain_version = {}
@@ -784,17 +883,18 @@ def schedule_network(
                     continue
                 if gain_version.get((name, i), -1) != n_covered_version:
                     gain_version[(name, i)] = n_covered_version
-                    heapq.heappush(heap, (-marginal_gain(footprints[name][i]), name, i))
+                    heapq.heappush(heap, (-marginal_gain(name, i), name, i))
                     continue
                 if -neg_gain <= 0:
                     break
                 selected[name].append(i)
-                fp_sel = np.asarray(footprints[name][i])
-                e = tile_edgeness(fp_sel, rim_frac=0.15)
+                fp_sel = fps[name][i]
+                e = cand_edge[name][i]
                 edgeness[fp_sel] = np.where(
                     counts[fp_sel] == 0, e, np.minimum(edgeness[fp_sel], e)
                 )
                 counts[fp_sel] += 1
+                update_gap_state(fp_sel)
                 n_covered_version += 1
                 if len(selected[name]) >= params[name].max_fields:
                     full.add(name)

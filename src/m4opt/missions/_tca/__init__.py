@@ -61,17 +61,17 @@ tca = Mission(
     ),
     detector=Detector(
         area=np.pi * np.square(0.5 * 25 * u.cm),
-        plate_scale=(3.3518 * u.arcsec) ** 2,
-        read_noise=7,
-        dark_noise=0.0015 * u.Hz,
-        gain=1,
+        plate_scale=(1.85 * u.deg / 2048) ** 2, # computed from the registered FOV considering the camera resolution
+        read_noise=10,
+        dark_noise=0.039 * u.Hz,
+        gain=3.06,
         background=SkyBackground.medium() + ZodiacalBackground(),
         bandpasses={
             band: bandpass_from_svo(f"SLOAN/SDSS.{band}prime_filter") for band in "griz"
         },
     ),
 )
-tca.__doc__ = r"""TAROT TCA (Les Makes).
+tca.__doc__ = r"""TAROT TCA (Calern).
 
 TAROT (Télescope à action rapide pour les objets transitoires) 
 is an automated telescope network located at different sites around 

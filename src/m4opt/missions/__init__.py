@@ -8,6 +8,7 @@ from ._ztf import ztf
 from ._tca import tca
 from ._tch import tch
 from ._tre import tre
+from ._tnc import tnc
 
 __all__ = (
     "Mission",
@@ -20,4 +21,5 @@ __all__ = (
     "tca",
     "tch",
     "tre",
+    "tnc",
 )

@@ -1,9 +1,9 @@
 from .._core import Network
-from ...missions import tre, tca, tch
+from ...missions import tre, tca, tch, tnc
 
 tarot = Network(
     name="tarot",
-    telescopes=[tre, tca, tch],
+    telescopes=[tre, tca, tch, tnc],
 )
 tarot.__doc__ = r"""TAROT (Télescope à action rapide pour les objets transitoires).
 TAROT is an automated telescope network located at different sites around 
