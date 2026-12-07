@@ -11,7 +11,7 @@ import time
 import healpy as hp
 import numpy as np
 
-__all__ = ["coverage_diagnostics", "preselect", "VARIANTS"]
+__all__ = ["coverage_diagnostics", "preselect", "DEFAULT_VARIANT", "VARIANTS"]
 
 
 class _Morphology:
@@ -502,7 +502,21 @@ class _HoleCreate(_Hole):
         return selected
 
 
+class _Default(_HoleCreate):
+    """Default gain of ``schedule-network``: ``holec`` with beta = 0.375 w.
+
+    Tuned on toy square-FoV missions (``benchmarks/overlap``): with the
+    default ``overlap_weight = 1`` it keeps E >= 0.98 with a near-maximal
+    S; ``overlap_weight = 0`` is the plain greedy on new probability.
+    """
+
+    beta_scale = 0.375
+
+
+DEFAULT_VARIANT = "default"
+
 VARIANTS = {
+    "default": _Default,
     "holec": _HoleCreate,
     "hole": _Hole,
     **{
@@ -526,7 +540,7 @@ VARIANTS = {
 }
 
 
-def preselect(pix_prob, fps, max_fields, nside, overlap_weight, variant="current"):
+def preselect(pix_prob, fps, max_fields, nside, overlap_weight, variant=DEFAULT_VARIANT):
     """Jointly preselect candidate fields of several missions.
 
     Parameters

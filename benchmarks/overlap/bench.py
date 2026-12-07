@@ -182,11 +182,11 @@ def tile_select(prob, fps, max_fields):
     return out
 
 
-def cases(split, families, nside, budgets=(1, 2)):
+def cases(split, families, nside, budgets=(1, 2), toy_k=TOY_K, toy_rot=range(TOY_ROT)):
     for mapname in SPLITS[split]:
         for family in families:
-            ks = TOY_K if family == "toy" else (0,)
-            rots = range(TOY_ROT) if family == "toy" else (0,)
+            ks = toy_k if family == "toy" else (0,)
+            rots = toy_rot if family == "toy" else (0,)
             for k, rot, b in itertools.product(ks, rots, budgets):
                 yield dict(map=mapname, family=family, k=k, rot=rot, budget=b, nside=nside)
 
@@ -247,7 +247,10 @@ def main_run(a):
     if a.baselines:
         configs += BASELINES
     configs += parse_configs(a.variants)
-    todo = [(c, configs) for c in cases(a.split, a.families, a.nside)]
+    todo = [
+        (c, configs)
+        for c in cases(a.split, a.families, a.nside, toy_k=a.k or TOY_K, toy_rot=a.rot or range(TOY_ROT))
+    ]
     print(f"{len(todo)} cases x {len(configs)} configs", flush=True)
     rows = []
     with Pool(a.jobs) as pool:
@@ -314,6 +317,8 @@ if __name__ == "__main__":
     r.add_argument("--nside", type=int, default=256)
     r.add_argument("--jobs", type=int, default=os.cpu_count())
     r.add_argument("--baselines", action="store_true")
+    r.add_argument("--k", type=float, nargs="*", help="toy grid steps (default: all)")
+    r.add_argument("--rot", type=int, nargs="*", help="toy rotations (default: all)")
     r.add_argument("--variants", nargs="*", default=[], help="variant[:w1,w2]")
     s = sub.add_parser("summary")
     s.add_argument("path")

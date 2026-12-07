@@ -487,7 +487,11 @@ def schedule_network(
         typer.Option(
             min=0,
             max=1,
-            help="Weight for the overlap term in the objective function. 0=no overlap, 1=recount each pixel when preselecting the most probable fields",
+            help="Weight of the hole term of the joint preselection (`--preselection-method pixel`). "
+            "0 = plain greedy on new probability; larger values favour fields that fill holes "
+            "between already selected fields and penalise fields that would create holes "
+            "(gain = new + 0.375 w (new probability in holes - probability of created holes)). "
+            "The default 1 is the tuned value",
         ),
     ] = 1,
     prob_objective: Annotated[
@@ -585,7 +589,7 @@ def schedule_network(
 
     ### Different preselection:
     The network scheduler can be used with two different preselection methods:
-    - `pixel`: the preselection of fields is now made jointly by computing the marginal probability gain (+ an overlap weight targeting the tiles edges) of a tile using `heapq`. The overlap weight is a variable between 0 and 1 allowing more or less overlap between the tiles. With 0 overlap, no tiles will ever superpose (unlike in the classic scheduler).
+    - `pixel`: the preselection of fields is made jointly by a greedy selection on the marginal probability gain of a tile, plus a hole term: probability of the new pixels that fall in a hole of the current coverage (closure of the covered area, radius half the smallest field width) minus the probability of the holes the tile would create. `--overlap-weight` (0 to 1) scales this term; 0 is the plain greedy on new probability. Hole diagnostics are written to `meta["preselection"]` of each schedule.
     - `tile`: the preselection of fields is the same as in `m4opt schedule` with fields being preselected independantly for each telescope of the network (will lead to superposition of preselected tiles). For a given number of tiles, will cover a smaller surface than the pixel method.
 
     ### Constraints:
