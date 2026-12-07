@@ -33,8 +33,13 @@ class _Morphology:
         nb = hp.get_all_neighbours(self.nside, idx, nest=True)
         return nb
 
-    def dilate(self, idx, r):
-        """Pixels within ``r`` steps of ``idx`` (including ``idx``)."""
+    def dilate(self, idx, r, layers=False):
+        """Pixels within ``r`` steps of ``idx`` (including ``idx``).
+
+        The result is ordered by distance; with ``layers=True`` the cumulative
+        sizes of the layers (distance 0, 1, ...) are also returned, so that
+        ``res[:sizes[k]]`` is the dilation by ``k``.
+        """
         idx = self.unique(idx)
         mask = self.mask
         mask[idx] = True
@@ -53,6 +58,10 @@ class _Morphology:
             frontier = nb
         res = np.concatenate(out)
         mask[res] = False
+        if layers:
+            sizes = np.cumsum([len(o) for o in out])
+            pad = np.full(max(0, r + 1 - len(sizes)), sizes[-1])
+            return res, np.concatenate([sizes, pad]).astype(np.int64)
         return res
 
     def closure(self, idx, r):
@@ -361,8 +370,8 @@ class _Hole(_Greedy):
 
     def update_holes(self, fp):
         r, morph = self.r, self.morph
-        window = morph.dilate(fp, 2 * r)
-        local = morph.dilate(fp, 4 * r)
+        local, sizes = morph.dilate(fp, 4 * r, layers=True)
+        window = local[: sizes[2 * r]]
         cov = local[self.counts[local] > 0]
         closed = morph.closure(cov, r)
         inside = np.zeros(len(self.p), bool)
@@ -421,9 +430,9 @@ class _HoleCreate(_Hole):
     def exact(self, name, i):
         fp = self.fps[name][i]
         r, morph = self.r, self.morph
-        window = morph.dilate(fp, 2 * r)
-        local = morph.dilate(fp, 4 * r)
-        cov = np.union1d(local[self.counts[local] > 0], fp)
+        local, sizes = morph.dilate(fp, 4 * r, layers=True)
+        window = local[: sizes[2 * r]]
+        cov = local[(self.counts[local] > 0) | (np.arange(len(local)) < len(fp))]
         closed = morph.closure(cov, r)
         mask = morph.mask
         mask[closed] = True
