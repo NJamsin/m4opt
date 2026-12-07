@@ -214,18 +214,23 @@ class _Current(_Greedy):
 
 
 class _Cap(_Old):
-    """Recount capped by the new mass: ``new + w * min(covered, new)``.
+    """Recount capped by the new mass: ``new + w * min(covered, lam * new)``.
 
     A fully stacked tile (new = 0) is worth 0, whatever the tile sizes; a tile
     that fills a hole is worth at most ``(1 + w) * new``. Both terms only
-    decrease when tiles are added, so the gain stays monotone.
+    decrease when tiles are added, so the gain stays monotone. With
+    ``lam > 1`` it is still monotone for ``w <= 1``: while the cap is not
+    reached the gain is ``(1 - w) new + w (new + covered)``, then
+    ``(1 + w lam) new``.
     """
+
+    lam = 1.0
 
     def gain(self, name, i):
         fp = self.fps[name][i]
         p, old = self.p[fp], self.counts[fp] > 0
         new = p[~old].sum()
-        return new + self.w * min(p[old].sum(), new)
+        return new + self.w * min(p[old].sum(), self.lam * new)
 
 
 class _CapCurrent(_Current):
@@ -312,6 +317,10 @@ VARIANTS = {
     "capcur": _CapCurrent,
     "dist": _Dist,
     "capdist": _CapDist,
+    **{
+        f"cap{lam:g}": type(f"_Cap{lam:g}", (_Cap,), {"lam": lam})
+        for lam in (1.5, 2.0, 3.0, 5.0)
+    },
 }
 
 

@@ -57,5 +57,7 @@ def plot(case, configs, out):
 if __name__ == "__main__":
     fam, mapname, k, rot = sys.argv[1], sys.argv[2], float(sys.argv[3]), int(sys.argv[4])
     case = dict(map=mapname, family=fam, k=k, rot=rot, budget=1, nside=256)
-    cfg = bench.REFERENCE + [("current_w1", "current", 1.0), ("old_w0.5", "old", 0.5)]
+    if len(sys.argv) > 6:
+        case["reso"] = float(sys.argv[6])
+    cfg = [("greedy0", "old", 0.0)] + bench.parse_configs(sys.argv[7:] or ["current:1"])
     plot(case, cfg, sys.argv[5])
