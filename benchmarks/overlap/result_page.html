@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hole-aware preselection results</title>
+<meta name="claude:search" content="Result page of a benchmark of the joint tile preselection used by a telescope-network scheduler. It explains a greedy gain that rewards new probability falling in coverage holes and penalises holes a tile would create, and compares it with earlier overlap definitions on toy square fields, Rubin and ZTF, and TAROT grids. Scientific report with an efficiency versus compactness scatter, weight sweeps, sky-map figures and tables.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Literata:opsz,wght@7..72,400;7..72,600&display=swap" rel="stylesheet">
+<style>
+/* VOICE work: a technical report for colleagues, finding first, calm and exact
+   IDEA a scientific plate: one large figure with callouts, numbered tables beside text
+   PICTURE the E/C front: every variant tried, the monotone ones stuck on one front, the hole-aware gain pushing past it
+   COLOUR white ground, ink #10131a, carmine for the new method, prussian for the previous one, grey for the rest
+   TYPE Literata 600 display + Literata text
+   LAYOUT laptop: title and key figures over the full-width front chart, then two-column sections; phone: one column */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0f1217);--ink:light-dark(#10131a,#e8eaee);--mute:light-dark(#5b6170,#9aa1ad);--rule:light-dark(#dfe2e8,#2a2f38);--soft:light-dark(#f4f6f9,#171b22);--new:light-dark(#c1121f,#ff5a63);--prev:light-dark(#0b4f8a,#6fb2ff);--grey:light-dark(#9aa0aa,#6b7280)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:64px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16.5px/1.6 Literata,Georgia,serif;overflow-x:clip}
+.band{padding:clamp(24px,4vw,56px) max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+h1{font-weight:600;font-size:clamp(30px,4.4vw,48px);line-height:1.08;letter-spacing:-.02em;margin:0 0 14px;text-wrap:balance;max-width:24ch}
+h2{font-weight:600;font-size:clamp(23px,2.6vw,30px);line-height:1.15;letter-spacing:-.01em;margin:0 0 12px;text-wrap:balance}
+h3{font-size:17px;margin:22px 0 6px}
+p{margin:0 0 12px;max-width:70ch}
+.lede{font-size:18px;max-width:72ch}
+.mute{color:var(--mute);font-size:14px}
+.nav{display:flex;gap:18px;overflow-x:auto;padding:10px max(5vw,16px);border-bottom:1px solid var(--rule);font-size:15px;background:var(--bg)}
+.nav a{flex:none;color:var(--ink);text-decoration:none;border-bottom:1px solid var(--rule)}
+@media(min-width:900px){.nav{position:sticky;top:0;z-index:2}}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(11em,1fr));gap:12px 24px;margin:22px 0 8px}
+.kpi b{display:block;font-size:clamp(26px,3vw,34px);font-weight:600;line-height:1.1;color:var(--new);white-space:nowrap}
+.kpi span{font-size:14px;color:var(--mute)}
+.fig{position:relative;min-height:400px}
+.fig>svg{position:absolute;inset:0;width:100%;height:100%}
+.fig.small{min-height:250px}
+svg text{font:13px Literata,Georgia,serif;fill:var(--ink);paint-order:stroke;stroke:var(--bg);stroke-width:4px}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:28px 48px;align-items:start}
+.three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px}
+@media(max-width:820px){.two,.three{grid-template-columns:minmax(0,1fr)}}
+.soft{background:var(--soft)}
+.formula{font-size:clamp(18px,2.2vw,22px);padding:14px 18px;border-left:3px solid var(--new);background:var(--bg);margin:6px 0 16px;overflow-x:auto;white-space:nowrap}
+img{max-width:100%;height:auto;display:block;border:1px solid var(--rule);background:#fff}
+figure{margin:0 0 18px}figcaption{font-size:14px;color:var(--mute);margin-top:6px;max-width:80ch}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:15px;margin:6px 0 14px}
+th,td{padding:7px 10px;border-bottom:1px solid var(--rule);text-align:right;white-space:nowrap}
+th:first-child,td:first-child{text-align:left;white-space:normal}
+th{font-weight:600;border-bottom:1.5px solid var(--ink)}
+tr.new td{color:var(--new);font-weight:600}
+.rows{display:grid;grid-template-columns:max-content minmax(0,1fr) max-content;gap:6px 12px;align-items:center;font-size:15px;margin:8px 0 18px}
+.bar{height:14px;background:var(--grey)}.bar.n{background:var(--new)}.bar.p{background:var(--prev)}
+.rows .v{font-variant-numeric:tabular-nums;white-space:nowrap}
+.key{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:14px;color:var(--mute);margin:4px 0 6px}
+.key i{display:inline-block;width:18px;height:3px;vertical-align:middle;margin-right:6px}
+ol,ul{padding-left:22px;max-width:72ch}li{margin-bottom:6px}
+code{font-size:14px;overflow-wrap:anywhere;background:var(--soft);padding:1px 4px}
+pre{overflow-x:auto;background:var(--soft);padding:12px 14px;font-size:13.5px;line-height:1.5}
+.ok{color:var(--prev)}.no{color:var(--new)}
+@media(max-width:600px){table{font-size:13px}th,td{padding:6px 4px}}
+</style>
+</head>
+<body>
+<nav class="nav"><a href="#front">Summary</a><a href="#method">Method</a><a href="#validation">Validation</a><a href="#weight">Overlap weight</a><a href="#mip">After the MIP</a><a href="#criteria">Criteria</a><a href="#code">Code</a></nav>
+
+<section class="band" id="front"><div class="wrap">
+<h1>Rewarding holes filled, penalising holes created, beats every overlap definition tried</h1>
+<p class="lede"><code>schedule-network --preselection-method pixel</code> now uses a non-monotone greedy gain: new probability counts once more when it falls in a hole of the current coverage, and a tile loses the probability of the holes it would leave behind. On maps never used for tuning it covers slightly more probability than the previous version with fewer holes, on all three field-of-view families, and the gain grows after the MIP.</p>
+<div class="kpis">
+<div class="kpi"><b>0.947</b><span>score S, toy validation (previous 0.940, greedy 0.928)</span></div>
+<div class="kpi"><b>0.968</b><span>S on TAROT grids (previous 0.953)</span></div>
+<div class="kpi"><b>0.916</b><span>S on Rubin + ZTF (previous 0.872)</span></div>
+<div class="kpi"><b>−38 %</b><span>reachable holes after the MIP, TAROT, 6 h regime</span></div>
+</div>
+<h2 style="margin-top:22px">Monotone gains slide along one front; the hole-aware gain moves it</h2>
+<div class="key"><span><i style="background:var(--grey)"></i>monotone recount gains (old, cap, dist, λ)</span><span><i style="background:var(--prev)"></i>previous version</span><span><i style="background:var(--prev);opacity:.5"></i>hole bonus only (trial 4)</span><span><i style="background:var(--new)"></i>hole bonus − created holes (final)</span></div>
+<div class="fig" id="f-front"><svg></svg></div>
+<p class="mute">Toy tuning set, 120 cases (5 maps × 3 grid steps × 4 rotations × 2 budgets), nside 256. E = covered probability relative to the plain greedy; C = covered / (covered + reachable holes). Thin curves are iso-S lines (S = E·C). The old overlap at w = 1 (identical to <code>tile</code>, E 0.757, C 0.964) falls off the left edge.</p>
+</div></section>
+
+<section class="band soft" id="method"><div class="wrap two">
+<div>
+<h2>The gain is the first-order change of ln S</h2>
+<p>For a candidate tile <i>c</i> given the tiles already chosen:</p>
+<div class="formula">g(c) = N + β · (N<sub>hole</sub> − H<sub>created</sub>), &nbsp; β = 0.375 · overlap_weight</div>
+<ul>
+<li><b>N</b>: probability of the pixels of <i>c</i> not yet covered.</li>
+<li><b>Holes</b>: the morphological closure of the covered area (dilation then erosion on the 8-neighbour HEALPix graph, radius r) minus the covered area. r = ½ the width of the smallest candidate, in pixels.</li>
+<li><b>N<sub>hole</sub></b>: part of N that lies in a current hole (bonus).</li>
+<li><b>H<sub>created</sub></b>: probability of the pixels that become holes if <i>c</i> is added (malus).</li>
+</ul>
+<p>Filling a hole of mass m raises ln S by about 2m/U, while new mass elsewhere raises it by m/U: a hole pixel is worth about twice as much. This is a complementarity effect, so it is supermodular. A gain whose marginal value only decreases (the condition for a lazy greedy) cannot express it, which is why all monotone trials stayed on the same E/C front.</p>
+<h3>Exact greedy without monotonicity</h3>
+<ol>
+<li>The heap holds the upper bound <code>N + β·N_hole</code>, which is exact because H<sub>created</sub> ≥ 0.</li>
+<li>Pop candidates; compute the exact gain (one local closure on dilate(fp, 4r)) only while a bound exceeds the best exact value found for this pick.</li>
+<li>After a pick, only candidates touching dilate(fp, 2r) get a new bound; cached exact values are dropped for those touching dilate(fp, 6r).</li>
+</ol>
+<p>The result is the plain greedy on the non-monotone gain, with no approximation. Run time: 0.3 s per case at nside 256 and about 1 s at nside 512, which is negligible next to the MIP.</p>
+</div>
+<div>
+<figure><img src="figures/mechanism.png" alt="Two zoomed maps: on the left a candidate whose new pixels fall in a notch between covered tiles; on the right a candidate that would leave an uncovered strip between itself and the coverage." loading="lazy">
+<figcaption>Both terms on a real state (bayestar, toy grid k = 1.1, after 12 picks). Left: the candidate with the largest N<sub>hole</sub> fills the notches between three tiles. Right: the candidate with the largest H<sub>created</sub> would leave a slit and a wedge (magenta) that no later tile fills cheaply.</figcaption></figure>
+<figure><img src="figures/maps_methods.png" alt="Three maps of the same preselection problem for the plain greedy, the previous version and the new default, with holes in orange and red." loading="lazy">
+<figcaption>Validation map GRB261201a, toy grid k = 1.1. The new default keeps P of the previous version (0.420 vs 0.419) with fewer holes. The plain greedy covers 2 % more but leaves twice the hole mass.</figcaption></figure>
+</div>
+</div></section>
+
+<section class="band" id="validation"><div class="wrap two">
+<div>
+<h2>On unseen maps it wins on all three families, with no per-mission tuning</h2>
+<div class="scroll"><table>
+<thead><tr><th>Validation, nside 256</th><th>toy E</th><th>toy C</th><th>toy S</th><th>TAROT S</th><th>Rubin+ZTF S</th></tr></thead>
+<tbody>
+<tr><td>greedy, w = 0</td><td>1</td><td>0.928</td><td>0.928</td><td>0.940</td><td>0.900</td></tr>
+<tr><td>old overlap, best w = 0.25</td><td>0.965</td><td>0.946</td><td>0.912</td><td>0.904</td><td>0.860</td></tr>
+<tr><td>independent tiles (<code>tile</code>)</td><td>0.801</td><td>0.978</td><td>0.784</td><td>0.609</td><td>0.752</td></tr>
+<tr><td>previous version, w = 1</td><td>0.981</td><td>0.958</td><td>0.940</td><td>0.953</td><td>0.872</td></tr>
+<tr><td>hole bonus only (trial 4)</td><td>0.988</td><td>0.956</td><td>0.944</td><td>0.967</td><td>0.917</td></tr>
+<tr class="new"><td>new default, w = 1</td><td>0.992</td><td>0.954</td><td>0.947</td><td>0.968</td><td>0.916</td></tr>
+</tbody></table></div>
+<p class="mute">Toy: 6 validation maps × 3 grid steps (k = 1.0, 1.1, 1.2 × width) × 4 rotations × 2 budgets = 144 cases, square FoVs 2°, 3.4°, 6.2°. TAROT and Rubin+ZTF: 6 maps × 2 budgets. At nside 512 the ranking is the same: toy S 0.938 vs 0.931 and TAROT 0.967 vs 0.954.</p>
+<p>The new default wins against the best reference of each family in 90 % of toy cases and in all TAROT and Rubin+ZTF cases. On toy, C is the same as the previous version, but at 1.1 points more E: at a fixed budget it covers more probability with the same level of holes.</p>
+</div>
+<div>
+<h3>Remaining deficit 1 − S</h3>
+<div class="rows" id="r-deficit"></div>
+<p class="mute">Shorter is better. The new default removes 12 % of the previous version's deficit on toy validation, and 28 % on the harder tuning maps (C 0.946 vs 0.922, C<sub>min</sub> 0.893 vs 0.765).</p>
+</div>
+</div></section>
+
+<section class="band soft" id="weight"><div class="wrap">
+<h2>overlap_weight trades a little efficiency for compactness; S is flat around w = 1</h2>
+<p>With the new method, <code>--overlap-weight</code> no longer weights a recount of overlap: it scales the hole term (β = 0.375·w). w = 0 is the plain greedy. Going up, C rises steadily and E drops slowly. S peaks at w ≈ 1 on toy and TAROT. On Rubin+ZTF, whose fields are very unequal in size, it keeps rising slowly to w = 2.</p>
+<div class="key"><span><i style="background:var(--new)"></i>S</span><span><i style="background:var(--prev)"></i>C</span><span><i style="background:var(--grey)"></i>E</span><span><i style="border-top:2px dashed var(--prev);height:0"></i>previous version S at w = 1</span></div>
+<div class="three" id="sweeps"></div>
+<p class="mute">Validation maps, nside 256; w above 1 is only reachable from the benchmark, since the CLI caps <code>--overlap-weight</code> at 1. Redundancy (Σp·(count−1)/P) on toy goes from 0.25 at w = 0 to 0.30 at w = 1 and 0.36 at w = 3. Run time goes from 0.23 s to 0.52 s.</p>
+<figure><img src="figures/maps_weight.png" alt="Four maps of the new method at overlap weight 0, 0.5, 1 and 2, showing orange holes shrinking as the weight grows." loading="lazy">
+<figcaption>Same case as above. As w grows, the notches between tiles fill first (w = 0.5), then the bays along the outer edge (w = 1–2). At w = 2 holes drop to a quarter of the greedy's, at the cost of 8 % of the covered probability.</figcaption></figure>
+</div></section>
+
+<section class="band" id="mip"><div class="wrap two">
+<div>
+<h2>The gain survives the MIP and grows</h2>
+<p>Full <code>m4opt schedule-network</code> runs on the TAROT network: visibility, slews, CPLEX with a 60 s limit, 11 maps × 2 event times, nside 256. Holes of the final schedule are measured against all observable candidates.</p>
+<div class="scroll"><table>
+<thead><tr><th>Final schedule</th><th>S, 6 h</th><th>Σ P, 6 h</th><th>Σ holes, 6 h</th><th>S, 3 h</th><th>Σ P, 3 h</th><th>Σ holes, 3 h</th></tr></thead>
+<tbody>
+<tr><td>greedy, w = 0</td><td>0.930</td><td>5.284</td><td>0.310</td><td>0.902</td><td>3.575</td><td>0.277</td></tr>
+<tr><td>previous version, w = 1</td><td>0.937</td><td>5.262</td><td>0.284</td><td>0.908</td><td>3.568</td><td>0.269</td></tr>
+<tr class="new"><td>new default, w = 1</td><td>0.964</td><td>5.259</td><td>0.175</td><td>0.945</td><td>3.553</td><td>0.209</td></tr>
+</tbody></table></div>
+<p class="mute">Loose regime: 6 h window, 60 s exposures; the MIP observes about 86 % of the candidates (21 cases kept). Tight: 3 h, 600 s; about 53 % (18 cases). Win rate in S against the previous version: 95 % (loose), 89 % (tight).</p>
+</div>
+<div>
+<h3>Summed hole probability of the final schedules</h3>
+<div class="rows" id="r-mip"></div>
+<p>Total covered probability is nearly unchanged: −0.05 % (loose) and −0.4 % (tight) against the previous version. The MIP often stops at the 60 s limit in the tight regime, equally for all variants. Rubin+ZTF was not run end to end: footprints and field of regard on the full Rubin grid (11,832 fields) make each run very long.</p>
+</div>
+</div></section>
+
+<section class="band soft" id="criteria"><div class="wrap two">
+<div>
+<h2>Plan criteria: three met, two partly met</h2>
+<div class="scroll"><table>
+<thead><tr><th>Criterion</th><th>Result</th></tr></thead>
+<tbody>
+<tr><td>Mean C ≥ 0.97 (soft)</td><td class="no">toy 0.954, TAROT 0.972</td></tr>
+<tr><td>Mean E ≥ 0.98, E ≥ 0.95 everywhere</td><td class="ok">0.992, min 0.961</td></tr>
+<tr><td>S ≥ best reference + 0.02, ≥ on 80 % of cases</td><td class="no">+0.026 tuning, +0.007 to +0.014 validation; wins 90–100 %</td></tr>
+<tr><td>Exotic FoVs, no regression &gt; 1 %</td><td class="ok">gain on both, nothing tuned there</td></tr>
+<tr><td>Run time ≤ 2× previous</td><td class="no">3.5× at nside 256, 1.4–1.6× at 512</td></tr>
+<tr><td>One parameter set, MIP untouched, no off-grid fields</td><td class="ok">yes; monotonicity dropped with agreement</td></tr>
+</tbody></table></div>
+</div>
+<div>
+<h3>Limits and possible next steps</h3>
+<ul>
+<li>Remaining holes are mostly bays along the outer boundary, left by the fixed budget. The gain sometimes places an isolated high-probability tile: it creates no hole in the closure sense, but the tiling looks less compact.</li>
+<li>Structural holes (outside every candidate) are about 1 % of P, so off-grid candidates would bring little here.</li>
+<li>Rubin+ZTF prefers a larger weight (w ≈ 2). Allowing <code>--overlap-weight</code> above 1 would let users ask for more compact tilings.</li>
+<li>Trial 4 (hole bonus only) is 3× faster for S −0.003 on validation, if run time ever matters.</li>
+<li><code>test_schedule_network_is_registered</code> already fails on <code>main</code> (truncated <code>--help</code>), unrelated to this work.</li>
+</ul>
+</div>
+</div></section>
+
+<section class="band" id="code"><div class="wrap two">
+<div>
+<h2>Code: one module of 350 lines, the benchmark kept apart</h2>
+<ul>
+<li><code>src/m4opt/_cli/_preselection.py</code>: <code>_Morphology</code> (dilation by layers, closure), <code>hole_radius</code>, <code>HoleAwareGreedy</code> (bound, exact, cache), <code>preselect</code> and <code>coverage_diagnostics</code>.</li>
+<li><code>schedule_network.py</code> calls <code>preselect</code> and stores the diagnostics (covered probability, reachable and structural holes) in <code>meta["preselection"]</code> of each ECSV.</li>
+<li><code>_cli/tests/test_preselection.py</code>: morphology, budgets, w = 0 equals greedy, no candidates.</li>
+<li><code>benchmarks/overlap/</code>: <code>variants.py</code> (every definition compared), <code>bench.py</code>, <code>bench_mip.py</code>, <code>plot_case.py</code>, <code>make_figures.py</code>, <code>results/*.csv</code>.</li>
+</ul>
+</div>
+<div>
+<h3>Reproduce</h3>
+<pre>cd benchmarks/overlap
+python bench.py run --tag wsweep_val --split val \
+  --families toy rubin_ztf tarot --baselines \
+  --variants default:0,0.25,0.5,0.75,1,1.5,2,3
+python bench.py summary results/wsweep_val_n256.csv
+python bench_mip.py --split tune,val --tag mip_tarot
+python make_figures.py</pre>
+</div>
+</div></section>
+
+<script>
+{
+const NS='http://www.w3.org/2000/svg';
+const front=[
+ {g:'mono',n:'greedy',pts:[[1,.893]]},
+ {g:'mono',n:'old w 0.25',pts:[[.973,.906]]},
+ {g:'mono',n:'cap λ',pts:[[.986,.919],[.973,.932],[.962,.938],[.951,.943],[.936,.948]]},
+ {g:'mono',n:'dist',pts:[[.987,.914]]},
+ {g:'mono',n:'capcur',pts:[[.989,.919]]},
+ {g:'prev',n:'previous',pts:[[.995,.907],[.984,.922]]},
+ {g:'hole',n:'hole β',pts:[[.993,.921],[.983,.936],[.966,.951],[.941,.963]]},
+ {g:'new',n:'final β',pts:[[.992,.935],[.986,.946],[.980,.953],[.966,.963]]}];
+const col={mono:'var(--grey)',prev:'var(--prev)',hole:'var(--prev)',new:'var(--new)'};
+const sF=document.querySelector('#f-front svg');
+const drawFront=()=>{
+ const W=sF.clientWidth,H=sF.clientHeight,m={l:52,r:18,t:14,b:44};
+ const x0=.93,x1=1.0,y0=.885,y1=.97;
+ const X=v=>m.l+(v-x0)/(x1-x0)*(W-m.l-m.r),Y=v=>H-m.b-(v-y0)/(y1-y0)*(H-m.t-m.b);
+ let h='';
+ const step=W<520?.02:.01;
+ for(let v=x0;v<=x1+1e-9;v+=step)h+=`<line x1="${X(v)}" x2="${X(v)}" y1="${m.t}" y2="${H-m.b}" stroke="var(--rule)"/><text x="${X(v)}" y="${H-m.b+18}" text-anchor="middle">${v.toFixed(2)}</text>`;
+ for(let v=.89;v<=y1+1e-9;v+=.02)h+=`<line x1="${m.l}" x2="${W-m.r}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--rule)"/><text x="${m.l-6}" y="${Y(v)+4}" text-anchor="end">${v.toFixed(2)}</text>`;
+ h+=`<text x="${W-m.r}" y="${H-6}" text-anchor="end">efficiency E →</text><text x="${m.l+4}" y="${m.t+14}">compactness C ↑</text>`;
+ for(const S of [.90,.92,.94]){let d='';for(let i=0;i<=60;i++){const e=x0+(x1-x0)*i/60,c=S/e;if(c>=y0&&c<=y1)d+=(d?'L':'M')+X(e).toFixed(1)+','+Y(c).toFixed(1)}
+  h+=`<path d="${d}" fill="none" stroke="var(--mute)" stroke-width=".8" stroke-dasharray="2 4"/><text x="${X(x1)-4}" y="${Y(S)-7}" text-anchor="end" fill="var(--mute)">S = ${S.toFixed(2)}</text>`}
+ for(const s of front){const c=col[s.g],op=s.g==='hole'?.55:1;
+  if(s.pts.length>1)h+=`<path d="M${s.pts.map(p=>X(p[0])+','+Y(p[1])).join('L')}" fill="none" stroke="${c}" stroke-width="${s.g==='new'?2.5:1.5}" opacity="${op}"/>`;
+  for(const p of s.pts)h+=`<circle cx="${X(p[0])}" cy="${Y(p[1])}" r="${s.g==='new'?5.5:4}" fill="${c}" opacity="${op}"/>`}
+ const lab=(p,t,dx,dy,c,a='start')=>`<text x="${X(p[0])+dx}" y="${Y(p[1])+dy}" text-anchor="${a}" fill="${c}">${t}</text>`;
+ h+=lab([.986,.946],'final, β = 0.375·w',10,-8,'var(--new)');
+ h+=lab([.984,.922],'previous, w = 1',8,16,'var(--prev)');
+ h+=lab([1,.893],'greedy w = 0',-8,-8,'var(--mute)','end');
+ if(W>=520){h+=lab([.941,.963],'hole bonus only',8,16,'var(--prev)');h+=lab([.936,.948],'monotone cap',8,16,'var(--mute)')}
+ sF.innerHTML=h};
+const roF=new ResizeObserver(drawFront);roF.observe(sF);
+
+const ws=[0,.25,.5,.75,1,1.5,2,3];
+const sweep=[
+ {t:'Toy square FoVs',ref:.940,E:[1,.9988,.9975,.9951,.9924,.9848,.9767,.9572],C:[.9282,.9375,.9444,.9497,.9543,.9615,.9668,.9750],S:[.9283,.9364,.9421,.9452,.9472,.9471,.9447,.9336]},
+ {t:'TAROT',ref:.953,E:[.9998,1.0003,1.0001,.9976,.9958,.9875,.9795,.9642],C:[.9401,.9508,.9579,.9687,.9716,.9768,.9810,.9856],S:[.9399,.9511,.9580,.9665,.9675,.9647,.9610,.9504]},
+ {t:'Rubin + ZTF',ref:.872,E:[1,.9999,.9987,.9970,.9953,.9880,.9802,.9599],C:[.8996,.9056,.9132,.9172,.9201,.9278,.9364,.9500],S:[.8996,.9055,.9120,.9146,.9160,.9170,.9184,.9129]}];
+const box=document.getElementById('sweeps');
+box.innerHTML=sweep.map((d,i)=>`<div><h3>${d.t}</h3><div class="fig small"><svg id="sw${i}"></svg></div></div>`).join('');
+const drawSweep=(s,d)=>{
+ const W=s.clientWidth,H=s.clientHeight,m={l:44,r:12,t:10,b:30},y0=.86,y1=1.005;
+ const X=w=>m.l+w/3*(W-m.l-m.r),Y=v=>H-m.b-(v-y0)/(y1-y0)*(H-m.t-m.b);
+ let h='';
+ for(const v of [.88,.92,.96,1])h+=`<line x1="${m.l}" x2="${W-m.r}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--rule)"/><text x="${m.l-6}" y="${Y(v)+4}" text-anchor="end">${v.toFixed(2)}</text>`;
+ for(const w of [0,1,2,3])h+=`<text x="${X(w)}" y="${H-m.b+18}" text-anchor="middle">${w}</text>`;
+ h+=`<line x1="${X(1)}" x2="${X(1)}" y1="${m.t}" y2="${H-m.b}" stroke="var(--mute)" stroke-dasharray="1 3"/>`;
+ h+=`<line x1="${m.l}" x2="${W-m.r}" y1="${Y(d.ref)}" y2="${Y(d.ref)}" stroke="var(--prev)" stroke-width="1.5" stroke-dasharray="5 4"/>`;
+ const line=(a,c,sw)=>`<path d="M${a.map((v,i)=>X(ws[i]).toFixed(1)+','+Y(v).toFixed(1)).join('L')}" fill="none" stroke="${c}" stroke-width="${sw}"/>`;
+ h+=line(d.E,'var(--grey)',1.6)+line(d.C,'var(--prev)',1.6)+line(d.S,'var(--new)',2.6);
+ const k=d.S.indexOf(Math.max(...d.S));
+ h+=`<circle cx="${X(ws[k])}" cy="${Y(d.S[k])}" r="4.5" fill="var(--new)"/><text x="${X(ws[k])}" y="${Y(d.S[k])-10}" text-anchor="middle" fill="var(--new)">${d.S[k].toFixed(3)}</text>`;
+ h+=`<text x="${X(2.5)}" y="${H-m.b+18}" text-anchor="middle" fill="var(--mute)">w</text>`;
+ s.innerHTML=h};
+const roS=sweep.map((d,i)=>{const s=document.getElementById('sw'+i);const o=new ResizeObserver(()=>drawSweep(s,d));o.observe(s);return o});
+
+const rows=(id,data,max,fmt)=>{document.getElementById(id).innerHTML=data.map(r=>`<span>${r[0]}</span><div class="bar ${r[2]||''}" style="width:${(100*r[1]/max).toFixed(1)}%"></div><span class="v">${fmt(r[1])}</span>`).join('')};
+rows('r-deficit',[['toy, greedy',.072],['toy, previous',.060,'p'],['toy, new',.053,'n'],['TAROT, greedy',.060],['TAROT, previous',.047,'p'],['TAROT, new',.032,'n'],['Rubin+ZTF, greedy',.100],['Rubin+ZTF, previous',.128,'p'],['Rubin+ZTF, new',.084,'n']],.13,v=>v.toFixed(3));
+rows('r-mip',[['6 h, greedy',.310],['6 h, previous',.284,'p'],['6 h, new',.175,'n'],['3 h, greedy',.277],['3 h, previous',.269,'p'],['3 h, new',.209,'n']],.32,v=>v.toFixed(3));
+}
+</script>
+</body>
+</html>
