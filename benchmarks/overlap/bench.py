@@ -1,7 +1,7 @@
 """Benchmark of the overlap definitions of the network preselection.
 
-Runs :func:`m4opt._cli._preselection.preselect` (the code used by
-``m4opt schedule-network``) on toy and real candidate grids, without
+Runs the preselection variants of ``variants.py`` (``default`` is the code
+used by ``m4opt schedule-network``) on toy and real candidate grids, without
 observability constraints, and scores each preselection with the hole
 diagnostics of :func:`coverage_diagnostics`.
 
@@ -20,7 +20,6 @@ Usage::
 import argparse
 import itertools
 import os
-import sys
 import warnings
 from multiprocessing import Pool
 from pathlib import Path
@@ -120,7 +119,10 @@ def grids(family, k, rot):
             out[name] = (fov, g)
         return out
     if family == "rubin_ztf":
-        return {n: (getattr(missions, n).fov, getattr(missions, n).skygrid) for n in ("rubin", "ztf")}
+        return {
+            n: (getattr(missions, n).fov, getattr(missions, n).skygrid)
+            for n in ("rubin", "ztf")
+        }
     if family == "tarot":
         out = {}
         for n in ("tca", "tch", "tre", "tnc"):
@@ -174,41 +176,40 @@ def case_footprints(mapname, family, k, rot, nside, prob):
     return out
 
 
-def tile_select(prob, fps, max_fields):
-    out = {}
-    for n, fl in fps.items():
-        mass = np.array([prob[fp].sum() for fp in fl])
-        out[n] = sorted(np.argsort(-mass, kind="stable")[: max_fields[n]].tolist())
-    return out
-
-
 def cases(split, families, nside, budgets=(1, 2), toy_k=TOY_K, toy_rot=range(TOY_ROT)):
     for mapname in SPLITS[split]:
         for family in families:
             ks = toy_k if family == "toy" else (0,)
             rots = toy_rot if family == "toy" else (0,)
             for k, rot, b in itertools.product(ks, rots, budgets):
-                yield dict(map=mapname, family=family, k=k, rot=rot, budget=b, nside=nside)
+                yield {
+                    "map": mapname,
+                    "family": family,
+                    "k": k,
+                    "rot": rot,
+                    "budget": b,
+                    "nside": nside,
+                }
 
 
 def run_case(args):
     case, configs = args
-    sys.path.insert(0, str(HERE.parents[1] / "src"))
-    from m4opt._cli._preselection import coverage_diagnostics, preselect
+    from variants import VARIANTS
+
+    from m4opt._cli._preselection import coverage_diagnostics
 
     nside = case["nside"]
     prob = load_map(case["map"], nside)
-    fps = case_footprints(case["map"], case["family"], case["k"], case["rot"], nside, prob)
+    fps = case_footprints(
+        case["map"], case["family"], case["k"], case["rot"], nside, prob
+    )
     budget0, r_deg = FAMILIES[case["family"]]
     max_fields = {n: budget0[n] * case["budget"] for n in fps}
     pix_deg = np.sqrt(41252.96 / (12 * nside**2))
-    r_px = max(1, int(round(r_deg / pix_deg)))
+    r_px = max(1, round(r_deg / pix_deg))
     rows = []
     for label, variant, w in configs:
-        if variant == "tile":
-            sel, info = tile_select(prob, fps, max_fields), {"runtime_s": 0.0, "new_mass": None}
-        else:
-            sel, info = preselect(prob, fps, max_fields, nside, w, variant=variant)
+        sel, info = VARIANTS[variant](prob, fps, max_fields, nside, w)
         d = coverage_diagnostics(prob, fps, sel, nside, r_px, info["new_mass"])
         dh = coverage_diagnostics(prob, fps, sel, nside, max(1, r_px // 2))
         rows.append(
@@ -249,7 +250,13 @@ def main_run(a):
     configs += parse_configs(a.variants)
     todo = [
         (c, configs)
-        for c in cases(a.split, a.families, a.nside, toy_k=a.k or TOY_K, toy_rot=a.rot or range(TOY_ROT))
+        for c in cases(
+            a.split,
+            a.families,
+            a.nside,
+            toy_k=a.k or TOY_K,
+            toy_rot=a.rot or range(TOY_ROT),
+        )
     ]
     print(f"{len(todo)} cases x {len(configs)} configs", flush=True)
     rows = []

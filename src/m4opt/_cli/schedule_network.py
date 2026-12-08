@@ -37,7 +37,7 @@ from m4opt.utils.console import progress, status
 from m4opt.utils.numpy import clump_nonzero_inclusive, full_indices
 
 from ._types import PhysicalQuantity
-from ._preselection import coverage_diagnostics, preselect
+from ._preselection import coverage_diagnostics, hole_radius, preselect
 from .schedule import (
     invert_footprints,
     invert_footprints_to_regions,  # noqa: F401
@@ -801,17 +801,15 @@ def schedule_network(
                 nside,
                 overlap_weight,
             )
-            # Holes: closure of the covered area minus the covered area, with a
-            # radius of half the width of the smallest candidate field.
-            widths = [np.sqrt(len(fp)) for fl in fps.values() for fp in fl]
-            hole_radius_px = max(1, int(round(0.5 * min(widths)))) if widths else 1
+            radius_px = hole_radius(fps)
             preselection_diag = coverage_diagnostics(
-                pix_prob, fps, selected, nside, hole_radius_px, presel_info["new_mass"]
+                pix_prob, fps, selected, nside, radius_px, presel_info["new_mass"]
             )
-            preselection_diag["hole_radius_px"] = hole_radius_px
+            preselection_diag["hole_radius_px"] = radius_px
             preselection_diag["runtime_s"] = presel_info["runtime_s"]
             print(
-                f"Found best fields after {presel_info['iterations']} iterations, "
+                f"Preselected {sum(map(len, selected.values()))} fields "
+                f"in {presel_info['runtime_s']:.2f} s, "
                 f"covering probability {preselection_diag['p_union']:.4f}; "
                 f"holes: reachable {preselection_diag['hole_mass_reachable']:.4f}, "
                 f"structural {preselection_diag['hole_mass_structural']:.4f}"
