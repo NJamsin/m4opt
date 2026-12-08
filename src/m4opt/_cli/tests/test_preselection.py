@@ -44,3 +44,10 @@ def test_preselect_respects_budget_and_w0_does_not_overlap(variant):
     assert diag["hole_mass_reachable"] >= 0
     selected, _ = preselect(prob, fps, {"a": 3, "b": 2}, NSIDE, 1.0, variant)
     assert [len(selected[n]) for n in "ab"] == [3, 2]
+
+
+@pytest.mark.parametrize("variant", list(VARIANTS))
+def test_preselect_without_candidates(variant):
+    prob = np.ones(hp.nside2npix(NSIDE))
+    selected, info = preselect(prob, {"a": [], "b": []}, {"a": 3, "b": 2}, NSIDE, 1.0, variant)
+    assert selected == {"a": [], "b": []}

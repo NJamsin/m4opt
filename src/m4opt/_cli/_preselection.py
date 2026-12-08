@@ -566,6 +566,10 @@ def preselect(pix_prob, fps, max_fields, nside, overlap_weight, variant=DEFAULT_
         Iterations, runtime, and new probability brought by each pick.
     """
     t0 = time.perf_counter()
+    if not any(len(fl) for fl in fps.values()):
+        empty = {n: [] for n in fps}
+        info = {"iterations": 0, "runtime_s": 0.0, "new_mass": empty, "order": empty}
+        return dict(empty), info
     greedy = VARIANTS[variant](pix_prob, fps, nside, overlap_weight)
     selected = greedy.run(max_fields)
     info = {
