@@ -39,6 +39,7 @@ from m4opt.utils.numpy import clump_nonzero_inclusive, full_indices
 
 from ._types import PhysicalQuantity
 from ._preselection import coverage_diagnostics, hole_radius, preselect
+from ._skymap_cut import cut_skymap
 from .schedule import (
     invert_footprints,
     invert_footprints_to_regions,  # noqa: F401
@@ -49,38 +50,6 @@ from .schedule import (
 Implementation of a multiple missions scheduler using a network class.
 Work in progress
 """
-
-# Helper functions to cut a skymap to a given credible level or surface area
-def cut_skymap_cl(skymap, cl=0.9):
-    """Keep only the pixels inside the `cl` credible region."""
-    prob = np.asarray(skymap["PROB"])
-    cl = u.Quantity(cl).to_value(u.dimensionless_unscaled)
-
-    sorted_indices = np.argsort(prob)[::-1]
-    cumulative_prob = np.cumsum(prob[sorted_indices])
-    cutoff_index = np.searchsorted(cumulative_prob, cl)
-    keep = sorted_indices[:cutoff_index + 1]
-
-    limited_prob = np.zeros_like(prob)
-    limited_prob[keep] = prob[keep]
-
-    out = skymap.copy()
-    out["PROB"][:] = limited_prob
-    return out, keep
-
-def cut_skymap_surf(skymap, surf):
-    """Keep only the highest-probability pixels covering `surf` (solid angle)."""
-    prob = np.asarray(skymap["PROB"])
-    pixel_area = 4 * np.pi * u.sr / len(prob)
-    n_keep = int((surf / pixel_area).to_value(u.dimensionless_unscaled))
-    keep = np.argsort(prob)[::-1][:n_keep]
-
-    limited_prob = np.zeros_like(prob)
-    limited_prob[keep] = prob[keep]
-
-    out = skymap.copy()
-    out["PROB"][:] = limited_prob  
-    return out, keep
 
 # Helper class/functions to have different configurations for each mission of the netwrok
 class PerMission:
@@ -671,14 +640,7 @@ def schedule_network(
         else:
             # Convert the user-supplied time to ISO/UTC so that it is consistent with the rest of the code
             event_time = Time(event_time, format="iso", scale="utc")
-        if prob_objective is not None and area_objective is not None:
-            raise UsageError(
-                "Only one of --prob-objective or --area-objective can be specified."
-            )
-        elif prob_objective is not None:
-            skymap_flat, _ = cut_skymap_cl(skymap_flat, cl=prob_objective)
-        elif area_objective is not None:
-            skymap_flat, _ = cut_skymap_surf(skymap_flat, surf=area_objective)
+        skymap_flat = cut_skymap(skymap_flat, prob_objective, area_objective)
 
     with status("propagating orbit"):
         observer_locations = {}
@@ -1202,6 +1164,8 @@ def schedule_network(
                 "snr": snr,
                 "cutoff": cutoff,
                 "mip_emphasis": mip_emphasis,
+                "prob_objective": prob_objective,
+                "area_objective": area_objective,
             }
             # NaN, not 0, when the solver stopped without any solution, so that
             # it cannot be mistaken for "nothing observable" (see also
