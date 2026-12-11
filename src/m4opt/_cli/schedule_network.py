@@ -875,8 +875,10 @@ def schedule_network(
     all_pixels_global = np.unique(
         np.concatenate([global_good_pixels[m.name] for m in network])
     )
-    if len(all_pixels_global) == 0:
-        raise ValueError("No observable pixels")
+    # No observable pixel (e.g. no preselected field because the sky map, cut by
+    # --prob-objective, has no probability where the telescopes can point): go
+    # on with an empty model, which writes empty schedules with the status
+    # "infeasible, no observable fields or pixels", like `m4opt schedule`.
     n_pixels_global = len(all_pixels_global)
     assert n_pixels_global >= max(n_pixels[m.name] for m in network), (
         "n_pixels_global < max local : bug dans l'union"
@@ -911,9 +913,12 @@ def schedule_network(
         float(skymap_flat_full["PROB"].sum()),
     )  # ← sum ≈ 1 ?
     print("skymap_full n_pixels:", len(skymap_flat_full))
-    print(
-        "all_pixels_global min/max:", all_pixels_global.min(), all_pixels_global.max()
-    )
+    if n_pixels_global > 0:
+        print(
+            "all_pixels_global min/max:",
+            all_pixels_global.min(),
+            all_pixels_global.max(),
+        )
     print(
         "frac PROB covered:",
         float(
@@ -934,7 +939,7 @@ def schedule_network(
         tc = target_coords[m.name]
         if len(tc) == 0:
             print(
-                f"{m.name}: n_obs=0, no fields are observable in the scheduling window"
+                f"{m.name}: n_obs=0, no field observable in the scheduling window or preselected"
             )
             continue
         sep = tc.separation(SkyCoord(ra_peak * u.deg, dec_peak * u.deg)).deg
