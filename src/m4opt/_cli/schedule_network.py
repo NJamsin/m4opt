@@ -464,18 +464,18 @@ def schedule_network(
             "The default 1 is the tuned value",
         ),
     ] = 1,
-    prob_objective: Annotated[
+    max_prob: Annotated[
         float | None,
         typer.Option(
-            "--prob-objective",
+            "--max-prob",
             min=0, max=1,
             help="Maximize probability up to this fraction",
         ),
     ] = None,
-    area_objective: Annotated[
+    max_area: Annotated[
         PhysicalQuantity[u.physical.solid_angle] | None,
         typer.Option(
-            "--area-objective",
+            "--max-area",
             help="Maximize area up to this solid angle, e.g. '100 deg2'",
         ),
     ] = None,
@@ -640,7 +640,7 @@ def schedule_network(
         else:
             # Convert the user-supplied time to ISO/UTC so that it is consistent with the rest of the code
             event_time = Time(event_time, format="iso", scale="utc")
-        skymap_flat = cut_skymap(skymap_flat, prob_objective, area_objective)
+        skymap_flat = cut_skymap(skymap_flat, max_prob, max_area)
 
     with status("propagating orbit"):
         observer_locations = {}
@@ -1169,8 +1169,8 @@ def schedule_network(
                 "snr": snr,
                 "cutoff": cutoff,
                 "mip_emphasis": mip_emphasis,
-                "prob_objective": prob_objective,
-                "area_objective": area_objective,
+                "max_prob": max_prob,
+                "max_area": max_area,
             }
             # NaN, not 0, when the solver stopped without any solution, so that
             # it cannot be mistaken for "nothing observable" (see also
