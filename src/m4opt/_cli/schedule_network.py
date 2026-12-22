@@ -2,6 +2,7 @@ import inspect
 import shlex
 import sys
 import tomllib
+import warnings
 from itertools import pairwise  # noqa: F401
 from pathlib import Path
 from types import SimpleNamespace, UnionType
@@ -37,9 +38,9 @@ from m4opt.synphot.extinction import DustExtinction  # noqa: F401
 from m4opt.utils.console import progress, status
 from m4opt.utils.numpy import clump_nonzero_inclusive, full_indices
 
-from ._types import PhysicalQuantity
 from ._preselection import coverage_diagnostics, hole_radius, preselect
-from ._skymap_cut import cut_skymap
+from ._skymap_cut import region_mask
+from ._types import PhysicalQuantity
 from .schedule import (
     invert_footprints,
     invert_footprints_to_regions,  # noqa: F401
@@ -50,6 +51,7 @@ from .schedule import (
 Implementation of a multiple missions scheduler using a network class.
 Work in progress
 """
+
 
 # Helper class/functions to have different configurations for each mission of the netwrok
 class PerMission:
@@ -438,7 +440,7 @@ def schedule_network(
         int,
         PerMission(),
         typer.Option(
-            min=1,
+            min=0,
             help="Consider only this many of the most probable fields. Raising "
             "it grows the problem roughly quadratically",
         ),
@@ -465,20 +467,22 @@ def schedule_network(
         ),
     ] = 1,
     max_prob: Annotated[
-        float | None,
+        float,
         typer.Option(
-            "--max-prob",
-            min=0, max=1,
-            help="Maximize probability up to this fraction",
+            min=0,
+            help="Only consider fields that overlap the credible region of this "
+            "level (e.g. 0.9); the plan still maximizes the probability of the "
+            "whole sky map",
         ),
-    ] = None,
+    ] = np.inf,
     max_area: Annotated[
         PhysicalQuantity[u.physical.solid_angle] | None,
         typer.Option(
-            "--max-area",
-            help="Maximize area up to this solid angle, e.g. '100 deg2'",
+            help="Only consider fields that overlap the most probable region of "
+            "this solid angle (e.g. '100 deg2'); the plan still maximizes the "
+            "probability of the whole sky map",
         ),
-    ] = None,
+    ] = np.inf * u.sr,
     timelimit: Annotated[
         PhysicalQuantity[u.physical.time],
         typer.Option(
@@ -612,6 +616,10 @@ def schedule_network(
     loc = locals()
     cli_values = {n: loc[n] for n in spec}
     params = resolve_params(network, cfg, spec, cli_values, visits)
+    if all(p.max_fields <= 0 for p in params.values()):
+        warnings.warn(
+            "max_fields = 0 for every mission of the network: the schedules will be empty."
+        )
 
     with status(f"Using network: {network.name}"):
         adaptive_exptime = False  # force constant exp time for now
@@ -640,7 +648,8 @@ def schedule_network(
         else:
             # Convert the user-supplied time to ISO/UTC so that it is consistent with the rest of the code
             event_time = Time(event_time, format="iso", scale="utc")
-        skymap_flat = cut_skymap(skymap_flat, max_prob, max_area)
+        # The region given by --max-prob/--max-area (the whole sky by default).
+        in_region = region_mask(np.asarray(skymap_flat["PROB"]), max_prob, max_area)
 
     with status("propagating orbit"):
         observer_locations = {}
@@ -711,10 +720,15 @@ def schedule_network(
                 dtype=object,
             )
 
-            # Discard fields that are not observable.
+            # Discard fields that are not observable, and all the fields of a
+            # mission disabled with max_fields = 0.
             good = np.asarray(
-                [len(intervals) > 0 for intervals in observable_intervals[mission.name]]
-            )
+                [
+                    len(intervals) > 0
+                    for intervals in observable_intervals[mission.name]
+                ],
+                dtype=bool,
+            ) & (params[mission.name].max_fields > 0)
             observable_intervals[mission.name] = observable_intervals[mission.name][
                 good
             ]
@@ -747,28 +761,42 @@ def schedule_network(
             )
             all_footprints[mission.name] = footprints[mission.name]
 
+            # Consider only the fields that overlap the region given by
+            # --max-prob/--max-area, whichever the preselection method.
+            good = np.flatnonzero(
+                [in_region[footprint].any() for footprint in footprints[mission.name]]
+            )
+            target_coords[mission.name] = target_coords[mission.name][good]
+            rolls[mission.name] = rolls[mission.name][good]
+            footprints[mission.name] = footprints[mission.name][good]
+            observable_intervals[mission.name] = observable_intervals[mission.name][
+                good
+            ]
+            field_ids[mission.name] = field_ids[mission.name][good]
+
         preselection_diag = None
         if preselection_method == "tile":
             # use the same "tile" approach as the default `schedule`
             for mission in network:
-                n_fields[mission.name] = params[mission.name].max_fields
-                if len(target_coords[mission.name]) > n_fields[mission.name]:
-                    good = np.argpartition(
-                        [
-                            -skymap_flat_full[footprint]["PROB"].sum()
-                            for footprint in footprints[mission.name]
-                        ],
-                        n_fields[mission.name],
-                    )[: n_fields[mission.name]]
-                    target_coords[mission.name] = target_coords[mission.name][good]
-                    rolls[mission.name] = rolls[mission.name][good]
-                    footprints[mission.name] = footprints[mission.name][good]
-                    observable_intervals[mission.name] = observable_intervals[
-                        mission.name
-                    ][good]
-                    field_ids[mission.name] = field_ids[mission.name][good]
-                else:
-                    n_fields[mission.name] = len(target_coords[mission.name])
+                # Never select a field with zero probability.
+                n_max = params[mission.name].max_fields
+                field_probs = np.asarray(
+                    [
+                        skymap_flat_full[footprint]["PROB"].sum()
+                        for footprint in footprints[mission.name]
+                    ]
+                )
+                good = np.flatnonzero(field_probs > 0)
+                if len(good) > n_max:
+                    good = good[np.argpartition(-field_probs[good], n_max)[:n_max]]
+                n_fields[mission.name] = len(good)
+                target_coords[mission.name] = target_coords[mission.name][good]
+                rolls[mission.name] = rolls[mission.name][good]
+                footprints[mission.name] = footprints[mission.name][good]
+                observable_intervals[mission.name] = observable_intervals[mission.name][
+                    good
+                ]
+                field_ids[mission.name] = field_ids[mission.name][good]
         else:
             pix_prob = np.asarray(skymap_flat_full["PROB"])
             fps = {
@@ -876,7 +904,7 @@ def schedule_network(
         np.concatenate([global_good_pixels[m.name] for m in network])
     )
     # No observable pixel (e.g. no preselected field because the sky map, cut by
-    # --prob-objective, has no probability where the telescopes can point): go
+    # --max-prob, does not overlap where the telescopes can point): go
     # on with an empty model, which writes empty schedules with the status
     # "infeasible, no observable fields or pixels", like `m4opt schedule`.
     n_pixels_global = len(all_pixels_global)
