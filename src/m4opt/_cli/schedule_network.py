@@ -38,6 +38,8 @@ from m4opt.synphot.extinction import DustExtinction  # noqa: F401
 from m4opt.utils.console import progress, status
 from m4opt.utils.numpy import clump_nonzero_inclusive, full_indices
 
+from ._capacity import capacity_cuts as find_capacity_cuts
+from ._capacity import visits_fit
 from ._preselection import coverage_diagnostics, hole_radius, preselect
 from ._skymap_cut import region_mask
 from ._types import PhysicalQuantity
@@ -315,7 +317,7 @@ def build_mission_table(
                 "exptime_max": exptime_max,
             },
             "objective_value": objective_value,
-            "best_bound": model.best_bound if has_model else 0,
+            "best_bound": model.best_bound / model.objective_scale if has_model else 0,
             "solution_status": (
                 model.solve_details.status
                 if has_model
@@ -433,7 +435,10 @@ def schedule_network(
     visits: Annotated[int, typer.Option(min=1, help="Number of visits")] = 1,
     cadence: Annotated[
         PhysicalQuantity[u.physical.time],
-        typer.Option(help="Minimum time separation between visits"),
+        typer.Option(
+            help="Minimum time between the end of a visit of a field and the "
+            "start of its next visit"
+        ),
     ] = 30 * u.min,
     nside: Annotated[int, typer.Option(help="HEALPix resolution")] = 512,
     max_fields: Annotated[
@@ -549,6 +554,19 @@ def schedule_network(
             rich_help_panel="Solver Options",
         ),
     ] = None,
+    capacity_cuts: Annotated[
+        bool,
+        typer.Option(
+            help="Bound the number of fields of each telescope in every stretch of "
+            "time between the start and the end of observability windows, counting "
+            "the slews and, with several visits, the cadence (see "
+            "`m4opt._cli._capacity`). Without it, the only bound is "
+            "(deadline - delay) / exposure time, which ignores the slews and the "
+            "windows of the fields: the solver then often cannot prove a plan "
+            "optimal when the windows are tight",
+            rich_help_panel="Solver Options",
+        ),
+    ] = True,
     network: Annotated[
         net.Network,
         typer.Option(
@@ -586,6 +604,8 @@ def schedule_network(
     ### Constraints:
     - FoV, slew, cuts exactly the same → **mission specific constraints grows linearly with the number of facilities**
     - Joint coverage constraints: `pixel_vars` is now shared across all facilities, concatenate all individual missions' `good pixels`.
+    - Cadence: with `--visits` > 1, visit k + 1 of a field starts at least `--cadence` after the end of visit k, as in `m4opt schedule`. Fields whose windows cannot hold all of their visits at this cadence are discarded before the preselection.
+    - Capacity cuts (`--capacity-cuts`, on by default): for each facility, the fields whose whole observability window lies in $[a, b]$ are at most $\lfloor (b - a + s) / (E + s) \rfloor$, with $E$ the exposure time of all the visits of a field and $s$ the shortest slew. With several visits, visit $k$ is also confined by the cadence to a shorter stretch, $b - a$ minus the exposures and cadences of the other visits, which gives a tighter bound when the cadence is long compared to the windows. The relaxation of the slew constraints is too weak to see this, so without them the solver often cannot prove a plan optimal when the windows are tight.
 
     ### Configuration:
     A `.yaml/yml/toml`configuration file can be passed as an option to the CLI to specify per missions parameters. The parameters declared in the configuration file will override the CLI options.
@@ -651,6 +671,9 @@ def schedule_network(
         # The region given by --max-prob/--max-area (the whole sky by default).
         in_region = region_mask(np.asarray(skymap_flat["PROB"]), max_prob, max_area)
 
+    # The same cadence for every mission.
+    cadence_s = cadence.to_value(u.s)
+
     with status("propagating orbit"):
         observer_locations = {}
         obstimes = {}
@@ -691,9 +714,6 @@ def schedule_network(
             target_coords[mission.name] = SkyCoord(
                 target_coords[mission.name].ra, target_coords[mission.name].dec
             )
-            cadence_s = cadence.to_value(
-                u.s
-            )  # now only fix cadence so no problem leaving it like this
             obs = obstimes[mission.name]
             obstimes_s = (obs - obs[0]).to_value(u.s)
             observable_intervals[mission.name] = np.asarray(
@@ -720,11 +740,15 @@ def schedule_network(
                 dtype=object,
             )
 
-            # Discard fields that are not observable, and all the fields of a
+            # Discard fields that are not observable, those whose windows cannot
+            # hold all the visits at the cadence, and all the fields of a
             # mission disabled with max_fields = 0.
             good = np.asarray(
                 [
                     len(intervals) > 0
+                    and visits_fit(
+                        intervals, params[mission.name].visit_exptime_min_s, cadence_s
+                    )
                     for intervals in observable_intervals[mission.name]
                 ],
                 dtype=bool,
@@ -986,6 +1010,8 @@ def schedule_network(
         model.context.cplex_parameters.emphasis.mip = getattr(
             model.cplex.parameters.emphasis.mip.values, mip_emphasis
         )
+        # Scale of the objective given to the solver (see "adding objective").
+        objective_scale = model.objective_scale = 1.0
         with status("assembling MILP model"):
             pixel_vars = model.binary_vars(n_pixels_global)
 
@@ -1049,6 +1075,24 @@ def schedule_network(
                         params[mission.name].visit_exptime_min_s[:-1]
                         + params[mission.name].visit_exptime_min_s[1:]
                     )
+
+            if visits > 1:
+                with status("adding cadence constraints"):
+                    # Visit k + 1 of an observed field comes at least the cadence
+                    # after the end of visit k (as in `m4opt schedule`). For a field
+                    # that is not observed, the visits are only kept in order.
+                    for mission in network:
+                        model.add_constraints_(
+                            (
+                                time_field_visit_vars[mission.name][:, 1:]
+                                - time_field_visit_vars[mission.name][:, :-1]
+                            )
+                            >= np.multiply.outer(
+                                field_vars[mission.name],
+                                cadence_s
+                                + params[mission.name].mean_consecutive_exptime_s,
+                            )
+                        )
 
             with status("adding slew constraints"):
                 for mission in network:
@@ -1114,19 +1158,62 @@ def schedule_network(
             # diff telescopes have diff tiles sont we need overlapping of some tiles to have a maximum coverage
 
             with status("adding cuts"):
+                n_capacity_cuts = {}
                 for mission in network:
-                    model.add_user_cut_constraint(
-                        model.sum_vars_all_different(field_vars[mission.name])
-                        <= (
-                            params[mission.name].deadline - params[mission.name].delay
-                        ).to_value(u.s)
-                        / params[mission.name].visit_exptime_min_s.sum()
+                    if capacity_cuts:
+                        # How many of the fields fit in each stretch of time,
+                        # counting the slews and the windows of the fields.
+                        intervals = observable_intervals[mission.name]
+                        slews = slew_time_s[mission.name]
+                        cuts = find_capacity_cuts(
+                            np.asarray([iv[:, 0].min() for iv in intervals]),
+                            np.asarray([iv[:, 1].max() for iv in intervals]),
+                            params[mission.name].visit_exptime_min_s,
+                            slews.min() if len(slews) > 0 else 0.0,
+                            cadence_s,
+                        )
+                        for fields, most in cuts:
+                            model.add_user_cut_constraint(
+                                model.sum_vars_all_different(
+                                    field_vars[mission.name][fields]
+                                )
+                                <= most
+                            )
+                        n_capacity_cuts[mission.name] = len(cuts)
+                    else:
+                        model.add_user_cut_constraint(
+                            model.sum_vars_all_different(field_vars[mission.name])
+                            <= (
+                                params[mission.name].deadline
+                                - params[mission.name].delay
+                            ).to_value(u.s)
+                            / params[mission.name].visit_exptime_min_s.sum()
+                        )
+                if capacity_cuts:
+                    print(
+                        "capacity cuts: "
+                        + ", ".join(f"{k}: {v}" for k, v in n_capacity_cuts.items())
                     )
 
             with status("adding objective function"):
+                # At high resolution the probability of one pixel (about 1e-7 at
+                # nside 512) is below CPLEX's optimality tolerance (1e-6): its
+                # presolve then treats these pixels as worthless, and reports a
+                # best bound below plans that it can itself find. Dividing by
+                # the mean probability puts the coefficients around 1, so only
+                # pixels below 1e-6 of the mean, at most 1e-6 of the total
+                # probability, can be neglected. Reported values are in
+                # probability units again (see `objective_scale`).
+                prob = np.asarray(skymap_flat_global["PROB"], dtype=float)
+                positive = prob[prob > 0]
+                objective_scale = 1 / positive.mean() if len(positive) else 1.0
+                model.objective_scale = objective_scale
+                if cutoff is not None:
+                    # The cutoff is a probability, the solver's bound is scaled.
+                    model._lower_cutoff._cutoff = cutoff * objective_scale
                 model.maximize(
                     model.scal_prod_vars_all_different(
-                        pixel_vars, skymap_flat_global["PROB"]
+                        pixel_vars, objective_scale * prob
                     )
                 )
 
@@ -1167,7 +1254,9 @@ def schedule_network(
                         model.solve_details.status,
                     )
                 else:
-                    print("objective:", solution.get_objective_value())
+                    print(
+                        "objective:", solution.get_objective_value() / objective_scale
+                    )
                     for m in network:
                         vals = np.asarray(solution.get_values(field_vars[m.name]))
                         print(
@@ -1180,7 +1269,14 @@ def schedule_network(
         with status("writing results"):
             if write_progress is not None:
                 QTable(
-                    rows=recorder.recorded if has_model else (),
+                    rows=[
+                        # Back to probability units.
+                        row._replace(
+                            current_objective=row.current_objective / objective_scale,
+                            best_bound=row.best_bound / objective_scale,
+                        )
+                        for row in (recorder.recorded if has_model else ())
+                    ],
                     names=ProgressData._fields,
                     dtype=[int, bool, float, float, float, int, int, int, float, float],
                 ).write(write_progress, format="ascii.ecsv", overwrite=True)
@@ -1197,6 +1293,7 @@ def schedule_network(
                 "snr": snr,
                 "cutoff": cutoff,
                 "mip_emphasis": mip_emphasis,
+                "capacity_cuts": capacity_cuts,
                 "max_prob": max_prob,
                 "max_area": max_area,
             }
@@ -1204,7 +1301,7 @@ def schedule_network(
             # it cannot be mistaken for "nothing observable" (see also
             # meta["solution_status"]).
             if solution is not None:
-                objective_value = solution.get_objective_value()
+                objective_value = solution.get_objective_value() / objective_scale
             elif has_model:
                 objective_value = np.nan
             else:
@@ -1238,6 +1335,9 @@ def schedule_network(
                 )
 
             for mission_name, table in tables.items():
+                if capacity_cuts:
+                    # Number of capacity cuts given to the solver.
+                    table.meta["capacity_cuts"] = n_capacity_cuts[mission_name]
                 if preselection_diag is not None:
                     table.meta["preselection"] = preselection_diag
                 table.write(
