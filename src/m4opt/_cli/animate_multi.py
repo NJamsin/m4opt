@@ -22,7 +22,7 @@ from ligo.skymap.plot.poly import cut_prime_meridian
 from ligo.skymap.postprocess import find_greedy_credible_levels
 from matplotlib import pyplot as plt
 from matplotlib.animation import FuncAnimation
-from matplotlib.colors import ListedColormap, to_rgb
+from matplotlib.colors import ListedColormap, LogNorm, to_rgb
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch, Polygon
 from matplotlib.transforms import BlendedAffine2D
@@ -34,7 +34,12 @@ from ..fov import footprint, footprint_healpix
 from ..synphot import observing
 from ..synphot.extinction import DustExtinction
 from ..utils.console import progress, status
+from ._adaptive import exptime_map
 from .core import app
+
+# Above the fields of regard, which would hide the fields already observed, and
+# below the contour of the credible region.
+FIELD_ZORDER = 1.5
 
 
 def _joint_coverage_steps(
@@ -45,10 +50,7 @@ def _joint_coverage_steps(
     """Return cumulative union probability after each observation starts."""
     covered_pixels = np.zeros(len(probabilities), dtype=bool)
     event_hours = sorted(
-        [
-            ((start_gps - event_time.gps) / 3600, pixels)
-            for start_gps, pixels in events
-        ],
+        [((start_gps - event_time.gps) / 3600, pixels) for start_gps, pixels in events],
         key=lambda event: event[0],
     )
     steps = []
@@ -62,6 +64,31 @@ def _joint_coverage_steps(
     return steps
 
 
+def _exptime_norm(durations_s: Iterable[np.ndarray]) -> LogNorm:
+    """Return one logarithmic color scale for the exposures of all schedules."""
+    durations_s = np.concatenate([np.asarray(d, dtype=float) for d in durations_s])
+    durations_s = durations_s[durations_s > 0]
+    if len(durations_s) == 0:
+        return LogNorm(1, 10)
+    vmin, vmax = durations_s.min(), durations_s.max()
+    if vmax < 1.01 * vmin:  # fixed exposure time: a scale needs some width
+        vmin, vmax = vmin / 1.5, vmax * 1.5
+    return LogNorm(vmin, vmax)
+
+
+def _single_bandpass(args: dict) -> str | None:
+    """Return the bandpass of a schedule, which must be the same for all visits."""
+    bandpass = args["bandpass"]
+    if isinstance(bandpass, str) or bandpass is None:
+        bandpass = [bandpass]
+    if len(set(bandpass)) > 1:
+        raise NotImplementedError(
+            "An exposure time map is not supported for a schedule that "
+            "uses more than one bandpass."
+        )
+    return bandpass[0]
+
+
 @dataclass
 class Schedule:
     name: str
@@ -70,6 +97,7 @@ class Schedule:
     visits: int
     footprint_patches: list[list[Polygon]]
     footprint_patches_zoom: list[list[Polygon]]
+    footprint_patches_exptime: list[list[Polygon]]
 
 
 @app.command()
@@ -110,8 +138,28 @@ def animate_multi(
         u.Quantity,
         typer.Option(help="Radius of optional zoomed inset"),
     ] = 10 * u.deg,
+    exptime_maps: Annotated[
+        bool | None,
+        typer.Option(
+            help="Add one map for each schedule, with fields colored by exposure "
+            "time [default: only if the schedules have --absmag-mean, but do not "
+            "share the same mission, magnitude, bandpass, and SNR]",
+            show_default=False,
+        ),
+    ] = None,
 ):
-    """Generate one animation comparing any number of schedules."""
+    """
+    Generate one animation comparing any number of schedules.
+
+    With --exptime-maps, each schedule also has its own map. The color of a field
+    is its exposure time. For schedules made with --absmag-mean, the background
+    is the exposure time required to detect a source of this magnitude at the mean
+    distance of the sky map, inside the 90% credible region. It has the same
+    colors, but paler; it is purple if shorter than all of the exposures, and gray
+    if longer. The source is detected in the pixels where the exposure time of the
+    field is at least that of the background. With --inset-center, these maps show
+    the region of the inset.
+    """
     if len(schedules) < 2:
         raise UsageError("animate-multi requires at least two schedule files.")
 
@@ -130,6 +178,7 @@ def animate_multi(
                     visits=args["visits"],
                     footprint_patches=[],
                     footprint_patches_zoom=[],
+                    footprint_patches_exptime=[],
                 )
             )
 
@@ -149,6 +198,21 @@ def animate_multi(
         )
         delays = [schedule.table.meta["args"]["delay"] for schedule in schedule_data]
         common_delay = all(delay == delays[0] for delay in delays[1:])
+        # One map of the required exposure time can only be shared by schedules
+        # that have the same sensitivity.
+        has_absmag = any(
+            schedule.table.meta["args"].get("absmag_mean") is not None
+            for schedule in schedule_data
+        )
+        if exptime_maps is None:
+            exptime_maps = has_absmag and any(
+                schedule.table.meta["args"].get(key) != first_args.get(key)
+                for schedule in schedule_data[1:]
+                for key in ("mission", "absmag_mean", "bandpass", "snr")
+            )
+            exptime_shared = has_absmag and not exptime_maps
+        else:
+            exptime_shared = False
         nside = first_args["nside"]
         skymap = first_args["skymap"]
         event_time = first_args.get("event_time")
@@ -171,8 +235,31 @@ def animate_multi(
 
     with status("making animation"), quantity_support():
         with status("setting up axes"):
-            fig = plt.figure(dpi=dpi)
-            gs = fig.add_gridspec(2, 1, height_ratios=[4, 1])
+            if exptime_maps:
+                n_rows = -(-len(schedule_data) // 2)
+                # Heights, in inches: map, timeline, panels, and color bar, with
+                # some space before each one.
+                heights = [3.8, 0.5, 1, 0.9, 2.4 * n_rows, 0.1, 0.15]
+                margins = 0.3, 0.6
+                height = sum(heights) + sum(margins)
+                fig = plt.figure(dpi=dpi, figsize=(9.6, height))
+                gs = fig.add_gridspec(
+                    len(heights),
+                    1,
+                    height_ratios=heights,
+                    hspace=0,
+                    top=1 - margins[0] / height,
+                    bottom=margins[1] / height,
+                )
+                gs_timeline, gs_panels, gs_colorbar = gs[2], gs[4], gs[6]
+                # Above the right end of the timeline.
+                inset_bottom = 1 - (margins[0] + sum(heights[:2]) - 0.2) / height
+                inset_rect = (0.79, inset_bottom, 0.2, 1.92 / height)
+            else:
+                fig = plt.figure(dpi=dpi)
+                gs = fig.add_gridspec(2, 1, height_ratios=[4, 1])
+                gs_timeline = gs[1]
+                inset_rect = (0.75, 0.45, 0.25, 0.25)
             schedule_colors = plt.get_cmap("plasma")(
                 np.linspace(0.05, 0.95, len(schedule_data))
             )
@@ -194,7 +281,7 @@ def animate_multi(
             ax_maps = [ax_map]
             if inset_center is not None:
                 ax_map_zoom = fig.add_axes(
-                    (0.75, 0.45, 0.25, 0.25),
+                    inset_rect,
                     projection="astro hours zoom",
                     center=inset_center,
                     radius=inset_radius,
@@ -271,36 +358,19 @@ def animate_multi(
                 schedule.mission.observer_location(time_steps)
                 for schedule in schedule_data
             ]
-            absmag_mean = first_args["absmag_mean"]
-            if absmag_mean is not None:
-                for schedule in schedule_data[1:]:
-                    args = schedule.table.meta["args"]
-                    for key in ("mission", "absmag_mean", "bandpass", "snr"):
-                        if args.get(key) != first_args.get(key):
-                            raise UsageError(
-                                "Exposure-time maps require matching mission, "
-                                f"magnitude, bandpass, and SNR; mismatch in {key!r}."
-                            )
+            if exptime_shared:
+                absmag_mean = first_args["absmag_mean"]
                 mission = schedule_data[0].mission
                 if mission.detector is None:
                     raise NotImplementedError(
                         "This mission does not define a detector model"
                     )
-                bandpass = first_args["bandpass"]
-                if isinstance(bandpass, str) or bandpass is None:
-                    bandpass = [bandpass]
-                if len(set(bandpass)) > 1:
-                    raise NotImplementedError(
-                        "An exposure time map is not supported for a schedule that "
-                        "uses more than one bandpass."
-                    )
+                bandpass = _single_bandpass(first_args)
                 with status("adding exposure time map"):
                     distmod = Distance(skymap_moc.meta["distmean"] * u.Mpc).distmod
                     with observing(
                         observer_location=observer_locations[0][0],
-                        target_coord=hpx.healpix_to_skycoord(
-                            np.arange(hpx.npix)
-                        ),
+                        target_coord=hpx.healpix_to_skycoord(np.arange(hpx.npix)),
                         obstime=time_steps[0],
                     ):
                         exptime = mission.detector.get_exptime(
@@ -309,7 +379,7 @@ def animate_multi(
                                 synphot.ConstFlux1D(absmag_mean * u.ABmag + distmod)
                             )
                             * DustExtinction(),
-                            bandpass[0],
+                            bandpass,
                         ).to_value(u.s)
                     exptime_min = u.Quantity(first_args["exptime_min"]).min()
                     vmin = min(
@@ -351,6 +421,7 @@ def animate_multi(
                             visible=False,
                             facecolor=color,
                             alpha=0.8,
+                            zorder=FIELD_ZORDER,
                         )
                         for subregion in (
                             region.regions if isinstance(region, Regions) else [region]
@@ -381,6 +452,7 @@ def animate_multi(
                                 visible=False,
                                 facecolor=color,
                                 alpha=0.8,
+                                zorder=FIELD_ZORDER,
                             )
                             for subregion in (
                                 region.regions
@@ -395,10 +467,9 @@ def animate_multi(
                     schedule.footprint_patches_zoom = footprint_patches_zoom
 
                 ivisit = np.arange(schedule.visits)
-                table["area"] = (
-                    np.empty((len(table), schedule.visits))
-                    * hpx.pixel_area.to(u.deg**2)
-                )
+                table["area"] = np.empty(
+                    (len(table), schedule.visits)
+                ) * hpx.pixel_area.to(u.deg**2)
                 table["prob"] = np.empty((len(table), schedule.visits))
                 selected_by_observation = list(
                     footprint_healpix(
@@ -419,8 +490,8 @@ def animate_multi(
                         np.bincount(selected_pixels, minlength=hpx.npix)
                         > ivisit[:, np.newaxis]
                     )
-                    row["area"] = (
-                        np.count_nonzero(visited, axis=1) * hpx.pixel_area.to(u.deg**2)
+                    row["area"] = np.count_nonzero(visited, axis=1) * hpx.pixel_area.to(
+                        u.deg**2
                     )
                     row["prob"] = np.sum(probs * visited, axis=1)
 
@@ -431,7 +502,102 @@ def animate_multi(
                     )
                 )
 
-            ax_timeline = fig.add_subplot(gs[1])
+            if exptime_maps:
+                with status("adding exposure time maps"):
+                    gs_panels = gs_panels.subgridspec(n_rows, 2, wspace=0.05)
+                    norm = _exptime_norm(
+                        schedule.table["duration"].to_value(u.s)
+                        for schedule in schedule_data
+                    )
+                    cmap = plt.get_cmap("viridis").with_extremes(over="0.85")
+                    credible = np.flatnonzero(cls <= 0.9)
+                    is_under = is_over = False
+                    for i, schedule in enumerate(schedule_data):
+                        if inset_center is None:
+                            ax = fig.add_subplot(
+                                gs_panels[i], projection="astro hours mollweide"
+                            )
+                        else:
+                            ax = fig.add_subplot(
+                                gs_panels[i],
+                                projection="astro hours zoom",
+                                center=inset_center,
+                                radius=inset_radius,
+                            )
+                        assert isinstance(ax, AutoScaledWCSAxes)
+                        ax.grid(linewidth=0.3)
+                        for key in ["ra", "dec"]:
+                            ax.coords[key].set_ticklabel_visible(False)
+                            ax.coords[key].set_ticks_visible(False)
+                        ax.set_title(schedule.name, fontsize="small")
+                        args = schedule.table.meta["args"]
+                        if args.get("absmag_mean") is not None:
+                            required = np.full(hpx.npix, np.nan)
+                            required[credible] = exptime_map(
+                                schedule.mission.detector,
+                                _single_bandpass(args),
+                                observer_locations[i][0],
+                                time_steps[0],
+                                hpx.healpix_to_skycoord(credible),
+                                args["snr"],
+                                args["absmag_mean"],
+                                skymap_moc.meta.get("distmean"),
+                            )
+                            is_under |= bool(np.any(required < norm.vmin))
+                            is_over |= bool(np.any(required > norm.vmax))
+                            # Infinite values would be drawn as missing ones.
+                            required = np.minimum(required, 1e3 * norm.vmax)
+                            ax.imshow_hpx(
+                                required, norm=norm, cmap=cmap, nested=True, alpha=0.4
+                            )
+                        ax.contour_hpx(
+                            cls,
+                            levels=[0.9],
+                            colors=[skymap_color],
+                            linewidths=0.8,
+                            nested=True,
+                        )
+                        transform = ax.get_transform("world")
+                        schedule.footprint_patches_exptime = [
+                            [
+                                plt.Polygon(
+                                    patch.get_xy(),
+                                    transform=transform,
+                                    visible=False,
+                                    facecolor=cmap(norm(exptime_s)),
+                                    edgecolor="black",
+                                    linewidth=0 if inset_center is None else 0.3,
+                                    zorder=3,
+                                )
+                                for patch in patches
+                            ]
+                            for patches, exptime_s in zip(
+                                schedule.footprint_patches
+                                if inset_center is None
+                                else schedule.footprint_patches_zoom,
+                                schedule.table["duration"].to_value(u.s),
+                            )
+                        ]
+                        for patch in chain.from_iterable(
+                            schedule.footprint_patches_exptime
+                        ):
+                            ax.add_patch(patch)
+                    fig.colorbar(
+                        plt.cm.ScalarMappable(norm, cmap),
+                        cax=fig.add_subplot(
+                            gs_colorbar.subgridspec(1, 3, width_ratios=[1, 3, 1])[1]
+                        ),
+                        extend={
+                            (False, False): "neither",
+                            (True, False): "min",
+                            (False, True): "max",
+                            (True, True): "both",
+                        }[is_under, is_over],
+                        label="Exposure time (s)",
+                        orientation="horizontal",
+                    )
+
+            ax_timeline = fig.add_subplot(gs_timeline)
             ax_timeline.set_xlim(0 * u.hour, deadline.to(u.hour))
             ax_timeline.set_xlabel(f"time in hours since event at {event_time}")
             ax_timeline.set_ylim(0, 1)
@@ -546,15 +712,17 @@ def animate_multi(
                 )
 
         with status("adding field of regard"):
-            instant_fields = [
-                schedule.mission.constraints(
-                    locations[:, np.newaxis],
-                    hpx.healpix_to_skycoord(np.arange(hpx.npix)),
-                    time_steps[:, np.newaxis],
-                )
-                for schedule, locations in zip(schedule_data, observer_locations)
-            ]
-            instantaneous_field_of_regard = np.logical_or.reduce(instant_fields)
+            # One time at a time: all of them at once would need tens of GB of
+            # memory for a sky map of high resolution.
+            pixel_coords = hpx.healpix_to_skycoord(np.arange(hpx.npix))
+            instantaneous_field_of_regard = np.zeros(
+                (len(time_steps), hpx.npix), dtype=bool
+            )
+            for schedule, locations in zip(schedule_data, observer_locations):
+                for i, field_of_regard in enumerate(instantaneous_field_of_regard):
+                    field_of_regard |= schedule.mission.constraints(
+                        locations[i], pixel_coords, time_steps[i]
+                    )
             averaged_field_of_regard = np.any(instantaneous_field_of_regard, axis=0)
             for ax in ax_maps:
                 ax.contourf_hpx(
@@ -599,6 +767,13 @@ def animate_multi(
                     visible_rows = schedule.table["start_time"] <= time
                     for patches, visible in zip(
                         schedule.footprint_patches, visible_rows
+                    ):
+                        for patch in patches:
+                            if visible != patch.get_visible():
+                                patch.set_visible(visible)
+                                blit.append(patch)
+                    for patches, visible in zip(
+                        schedule.footprint_patches_exptime, visible_rows
                     ):
                         for patch in patches:
                             if visible != patch.get_visible():
