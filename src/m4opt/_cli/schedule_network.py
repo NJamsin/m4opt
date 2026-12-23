@@ -557,8 +557,6 @@ def schedule_network(
             "balanced",
             "feasibility",
             "optimality",
-            "bestbound",
-            "hiddenfeas",
             "heuristic",
         ],
         typer.Option(
