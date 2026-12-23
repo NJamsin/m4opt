@@ -143,6 +143,107 @@ def capacity_cuts(begin, end, exptime, slew, cadence=0.0):
     ]
 
 
+def energy_cuts(
+    begin, end, exptime_min, exptime_max, slew, visits=1, cadence=0.0, max_cuts=500
+):
+    r"""
+    Bound the exposure time that fits in each stretch of time.
+
+    This is the counterpart of `capacity_cuts` for fields that each have their
+    own, variable exposure time :math:`e_j`. Count each exposure with the slew
+    that follows it, of at least :math:`s`: these stretches do not overlap. If
+    all the exposures of a set of fields lie in :math:`[a, b]`, then
+
+    .. math::
+
+        \sum_j (e_j + s r_j) \leq b - a + s
+
+    With several visits, each visit is an exposure of its own. The visits
+    before and after it, with their cadence, shorten the time in which it can
+    take place.
+
+    Parameters
+    ----------
+    begin, end : numpy.ndarray
+        Start of the first window and end of the last window of each field, in
+        seconds.
+    exptime_min, exptime_max : numpy.ndarray
+        Shortest and longest exposure time of a visit of each field, in
+        seconds.
+    slew : float
+        Shortest slew time between two of the fields, in seconds.
+    visits : int
+        Number of visits of each field.
+    cadence : float
+        Shortest time between the end of a visit of a field and the start of
+        its next visit, in seconds.
+    max_cuts : int
+        Return at most this number of cuts, those where the demand for time
+        exceeds the time available by the largest factor.
+
+    Returns
+    -------
+    exptime_coefs, field_coefs : numpy.ndarray
+        Coefficients of the exposure time :math:`e_j` and of the binary
+        variable :math:`r_j` of each field (columns) in each cut (rows).
+    bounds : numpy.ndarray
+        Upper bound of each cut, in seconds.
+
+    Examples
+    --------
+    Two fields that share a window of 100 s, with a slew of 5 s:
+    :math:`e_0 + e_1 + 5 (r_0 + r_1) \leq 105`.
+
+    >>> from m4opt._cli._capacity import energy_cuts
+    >>> energy_cuts([0, 0], [100, 100], [10, 10], [100, 100], 5)
+    (array([[1., 1.]]), array([[5., 5.]]), array([105.]))
+    """
+    begin, end, exptime_min, exptime_max = (
+        np.asarray(x, dtype=float) for x in (begin, end, exptime_min, exptime_max)
+    )
+    n = len(begin)
+    if n == 0:
+        return np.empty((0, 0)), np.empty((0, 0)), np.empty(0)
+    # One row per visit, one column per field.
+    k = np.arange(visits)[:, np.newaxis]
+    step = exptime_min + cadence
+    first = begin + k * step
+    last = end - (visits - 1 - k) * step
+    # The next exposure is of another field after the last visit; after the
+    # others, it may be the next visit of the same field.
+    pad = np.where(k == visits - 1, slew, min(slew, cadence))
+
+    seen = {}
+    for a in np.unique(first):
+        for b in np.unique(last):
+            if b <= a:
+                continue
+            inside = (first >= a - 1e-6) & (last <= b + 1e-6)
+            on_exptime = inside.sum(axis=0).astype(float)
+            on_field = np.where(inside, pad, 0.0).sum(axis=0)
+            bound = b - a + slew
+            most = np.maximum(on_exptime * exptime_max + on_field, 0).sum()
+            if most > bound + 1e-6:
+                key = on_exptime.tobytes() + np.round(on_field, 6).tobytes()
+                if key not in seen or bound < seen[key][2]:
+                    seen[key] = on_exptime, on_field, bound, most / bound
+    if not seen:
+        return np.empty((0, n)), np.empty((0, n)), np.empty(0)
+    tightest = sorted(seen.values(), key=lambda cut: -cut[3])[:max_cuts]
+    on_exptime, on_field, bounds, _ = map(np.asarray, zip(*tightest))
+    # Drop the cuts that another one implies term by term.
+    order = np.argsort(bounds, kind="stable")
+    on_exptime, on_field, bounds = on_exptime[order], on_field[order], bounds[order]
+    keep = np.ones(len(bounds), dtype=bool)
+    for i in range(1, len(bounds)):
+        keep[i] = not np.any(
+            keep[:i]
+            & np.all(on_exptime[:i] >= on_exptime[i], axis=1)
+            & np.all(on_field[:i] >= on_field[i] - 1e-6, axis=1)
+        )
+    return on_exptime[keep], on_field[keep], bounds[keep]
+
+
 def visits_fit(intervals, exptimes, cadence):
     """
     Whether all the visits of one field fit in its observability windows.

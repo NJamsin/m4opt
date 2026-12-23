@@ -38,8 +38,26 @@ from m4opt.synphot.extinction import DustExtinction  # noqa: F401
 from m4opt.utils.console import progress, status
 from m4opt.utils.numpy import clump_nonzero_inclusive, full_indices
 
+from ._adaptive import (
+    QUANTILES,
+    add_depth_constraints,
+    add_exptime_vars,
+    add_region_constraints,
+    add_slew_constraints,
+    check_adaptive,
+    detected_pixels,
+    exptime_map,
+    exptime_quantiles,
+    field_exptime_max,
+    greedy_plan,
+    plan_efficiency,
+    preselect_depth,
+    reachable_fields,
+    region_start,
+    useful_exptime_min,
+)
 from ._capacity import capacity_cuts as find_capacity_cuts
-from ._capacity import visits_fit
+from ._capacity import energy_cuts, visits_fit
 from ._preselection import coverage_diagnostics, hole_radius, preselect
 from ._skymap_cut import region_mask
 from ._types import PhysicalQuantity
@@ -197,6 +215,7 @@ def build_mission_table(
     objective_value,
     model,
     has_model,
+    exptime_field_vars=None,  # dict; None with a fixed exposure time
 ):
     nf = n_fields[mission_name]
 
@@ -210,7 +229,14 @@ def build_mission_table(
         time_field_visit_values = solution.get_values(
             time_field_visit_vars[mission_name]
         )
-        exptime_field_values = np.tile(visit_exptime_min_s, (nf, 1))
+        if exptime_field_vars is None:
+            exptime_field_values = np.tile(visit_exptime_min_s, (nf, 1))
+        else:
+            # The same exposure time for all of the visits of a field.
+            exptime_field_values = np.tile(
+                solution.get_values(exptime_field_vars[mission_name])[:, np.newaxis],
+                visits,
+            )
 
     # per mission table
     idx = np.flatnonzero(field_values)
@@ -451,14 +477,19 @@ def schedule_network(
         ),
     ] = 50,
     preselection_method: Annotated[
-        Literal["pixel", "tile"],
+        Literal["auto", "pixel", "tile", "depth"],
         typer.Option(
-            help="Method to use for the preselection of observables tiles to schedule:"
-            'Possible options are "pixel" or "tile"'
-            "`pixel`: Preselection is done jointly and avoid recounting a pixel's probability more than once - more adapted to a fixed exposure time. (can lead to small gaps in the coverage)"
-            "`tile`: Preselection is done by selectionning the most probable tile for each telescopes independantly - more adapted to an adaptive exposure time."
+            help="Method to use for the preselection of the fields to schedule. "
+            "`pixel`: joint selection that avoids counting the probability of a pixel "
+            "more than once; for a fixed exposure time (can lead to small gaps in "
+            "the coverage). "
+            "`tile`: the most probable fields of each telescope, independently. "
+            "`depth`: the fields of a quick plan of the whole network that accounts "
+            "for the exposure times, then those with the most detectable "
+            "probability; for an adaptive exposure time only. "
+            "`auto`: `depth` with --absmag-mean, `pixel` otherwise"
         ),
-    ] = "pixel",
+    ] = "auto",
     overlap_weight: Annotated[
         float,
         typer.Option(
@@ -587,25 +618,28 @@ def schedule_network(
     Generate an observing plan for a (GW) skymap.
 
     This is a work in progress, major changes are expected.
-    For now, only supports a fixed exposure time.
-
-    Planned changes:
-    - Implement the other two modes of `m4opt schedule` (adaptative exposure time)
+    Supports a fixed exposure time and, with `--absmag-mean`, an adaptive one.
 
     # m4opt schedule-network
 
-    ### Current state: only a mono-filter, fixed exposure time version (adaptation of the [problem 1](https://m4opt.readthedocs.io/en/latest/design/milp.html#problem-1-fixed-exposure-time) from the documentation)
+    ### Current state: only a mono-filter version, adaptation of the [problem 1](https://m4opt.readthedocs.io/en/latest/design/milp.html#problem-1-fixed-exposure-time) (fixed exposure time), [problem 3](https://m4opt.readthedocs.io/en/latest/design/milp.html#problem-3-variable-exposure-time) (variable exposure time) and problem 4 (the same with a distribution of absolute magnitudes) from the documentation
+
+    ### Adaptive exposure time:
+    With `--absmag-mean`, each field has its own exposure time, between `--exptime-min` and the longest one that its windows and `--exptime-max` allow. The exposure time that detects the source depends on the telescope (detector, bandpass), so it is computed for each of them. Exposures of several telescopes, or several visits, are not added up. The fields that cannot detect the source in any pixel are discarded before the preselection.
+
+    By default, the apparent magnitude of the source has a distribution in each pixel, as in `m4opt schedule`: it combines the distance of the sky map with `--absmag-mean` and `--absmag-stdev`, and the schedule maximizes the probability of detection. If several telescopes observe a pixel, the most sensitive exposure counts. The solver groups the pixels that lie in the same fields, with a piecewise linear detection curve for each group (error of at most 0.5%), so `best_bound` is approximate; `objective_value` is computed from the pixels. With `--no-appmag-dist`, the source has the magnitude `--absmag-mean` at the mean distance of the sky map, and a pixel is either detected or not.
 
     ### Different preselection:
-    The network scheduler can be used with two different preselection methods:
+    The network scheduler can be used with three different preselection methods. The default, `auto`, is `depth` with an adaptive exposure time and `pixel` with a fixed one:
     - `pixel`: the preselection of fields is made jointly by a greedy selection on the marginal probability gain of a tile, plus a hole term: probability of the new pixels that fall in a hole of the current coverage (closure of the covered area, radius half the smallest field width) minus the probability of the holes the tile would create. `--overlap-weight` (0 to 1) scales this term; 0 is the plain greedy on new probability. Hole diagnostics are written to `meta["preselection"]` of each schedule.
     - `tile`: the preselection of fields is the same as in `m4opt schedule` with fields being preselected independantly for each telescope of the network (will lead to superposition of preselected tiles). For a given number of tiles, will cover a smaller surface than the pixel method.
+    - `depth`: only with an adaptive exposure time. The other methods ignore the time that a field takes: `pixel` gives a region to the telescope with the largest field of view, even if it would need hours to detect the source there. This method first makes a quick greedy plan of the whole network, with the exposure times, the windows and the slews, and selects its fields. The remaining places go to the fields of each telescope with the most detectable probability; fields of different telescopes can overlap.
 
     ### Constraints:
     - FoV, slew, cuts exactly the same → **mission specific constraints grows linearly with the number of facilities**
     - Joint coverage constraints: `pixel_vars` is now shared across all facilities, concatenate all individual missions' `good pixels`.
     - Cadence: with `--visits` > 1, visit k + 1 of a field starts at least `--cadence` after the end of visit k, as in `m4opt schedule`. Fields whose windows cannot hold all of their visits at this cadence are discarded before the preselection.
-    - Capacity cuts (`--capacity-cuts`, on by default): for each facility, the fields whose whole observability window lies in $[a, b]$ are at most $\lfloor (b - a + s) / (E + s) \rfloor$, with $E$ the exposure time of all the visits of a field and $s$ the shortest slew. With several visits, visit $k$ is also confined by the cadence to a shorter stretch, $b - a$ minus the exposures and cadences of the other visits, which gives a tighter bound when the cadence is long compared to the windows. The relaxation of the slew constraints is too weak to see this, so without them the solver often cannot prove a plan optimal when the windows are tight.
+    - Capacity cuts (`--capacity-cuts`, on by default): for each facility, the fields whose whole observability window lies in $[a, b]$ are at most $\lfloor (b - a + s) / (E + s) \rfloor$, with $E$ the exposure time of all the visits of a field and $s$ the shortest slew. With several visits, visit $k$ is also confined by the cadence to a shorter stretch, $b - a$ minus the exposures and cadences of the other visits, which gives a tighter bound when the cadence is long compared to the windows. The relaxation of the slew constraints is too weak to see this, so without them the solver often cannot prove a plan optimal when the windows are tight. With an adaptive exposure time, similar cuts bound the time itself: the exposure times and the slews of the fields whose windows lie in $[a, b]$ add up to at most $b - a + s$. Each observed field also gets at least the exposure time that detects the source in one of its pixels.
 
     ### Configuration:
     A `.yaml/yml/toml`configuration file can be passed as an option to the CLI to specify per missions parameters. The parameters declared in the configuration file will override the CLI options.
@@ -642,12 +676,22 @@ def schedule_network(
         )
 
     with status(f"Using network: {network.name}"):
-        adaptive_exptime = False  # force constant exp time for now
+        adaptive_exptime = absmag_mean is not None
 
-    if adaptive_exptime and bandpass is not None and len(bandpass) > 1:
-        raise NotImplementedError(
-            "A variable exposure time is not supported with more than one bandpass."
-        )
+    if preselection_method == "depth" and not adaptive_exptime:
+        raise UsageError("--preselection-method=depth requires --absmag-mean.")
+
+    adaptive_bandpass = {}
+    if adaptive_exptime:
+        for mission in network:
+            p = params[mission.name]
+            if p.max_fields > 0:
+                adaptive_bandpass[mission.name] = check_adaptive(
+                    mission,
+                    p.visit_bandpasses,
+                    p.visit_exptime_min_s,
+                    p.exptime_max.to_value(u.s),
+                )
     # filter_changes = [lhs != rhs for lhs, rhs in pairwise(visit_bandpasses)] # not usable for now
 
     with status("loading sky map"):
@@ -668,6 +712,15 @@ def schedule_network(
         else:
             # Convert the user-supplied time to ISO/UTC so that it is consistent with the rest of the code
             event_time = Time(event_time, format="iso", scale="utc")
+        if (
+            adaptive_exptime
+            and appmag_dist
+            and not {"DISTMU", "DISTSIGMA"} <= set(skymap_flat.colnames)
+        ):
+            raise UsageError(
+                "The sky map has no distance in each pixel, so the distribution of "
+                "the apparent magnitude is unknown: --absmag-mean cannot be used."
+            )
         # The region given by --max-prob/--max-area (the whole sky by default).
         in_region = region_mask(np.asarray(skymap_flat["PROB"]), max_prob, max_area)
 
@@ -798,8 +851,119 @@ def schedule_network(
             ]
             field_ids[mission.name] = field_ids[mission.name][good]
 
+        if adaptive_exptime:
+            # Before the preselection, so that it does not spend its fields on
+            # those where this telescope cannot detect the source.
+            pix_prob = np.asarray(skymap_flat_full["PROB"])
+            exptime_pixel_s = {}  # all-sky; infinite outside of the footprints
+            exptime_field_max_s = {}
+            for mission in network:
+                name = mission.name
+                exptime_pixel_s[name] = np.full(
+                    (len(pix_prob), len(QUANTILES)) if appmag_dist else len(pix_prob),
+                    np.inf,
+                    dtype=np.float32 if appmag_dist else float,
+                )
+                exptime_field_max_s[name] = np.asarray(
+                    [
+                        field_exptime_max(
+                            intervals,
+                            visits,
+                            cadence_s,
+                            params[name].exptime_max.to_value(u.s),
+                        )
+                        for intervals in observable_intervals[name]
+                    ]
+                )
+                if len(footprints[name]) == 0:
+                    continue
+                pixels = np.unique(np.concatenate(footprints[name]))
+                sight = (
+                    mission.detector,
+                    adaptive_bandpass[name],
+                    observer_locations[name][0],
+                    obstimes[name][0],
+                    hpx.healpix_to_skycoord(pixels),
+                    snr,
+                    absmag_mean,
+                )
+                exptime_pixel_s[name][pixels] = (
+                    exptime_quantiles(
+                        *sight,
+                        absmag_stdev,
+                        skymap_flat_full["DISTMU"][pixels],
+                        skymap_flat_full["DISTSIGMA"][pixels],
+                    )
+                    if appmag_dist
+                    else exptime_map(*sight, skymap_moc.meta.get("distmean"))
+                )
+                good = np.flatnonzero(
+                    reachable_fields(
+                        footprints[name],
+                        exptime_field_max_s[name],
+                        exptime_pixel_s[name],
+                        pix_prob,
+                    )
+                )
+                print(
+                    f"{name}: {len(good)} of {len(footprints[name])} observable "
+                    "fields can detect the source"
+                )
+                target_coords[name] = target_coords[name][good]
+                rolls[name] = rolls[name][good]
+                footprints[name] = footprints[name][good]
+                observable_intervals[name] = observable_intervals[name][good]
+                field_ids[name] = field_ids[name][good]
+                exptime_field_max_s[name] = exptime_field_max_s[name][good]
+
         preselection_diag = None
-        if preselection_method == "tile":
+        if preselection_method == "auto":
+            preselection_method = "depth" if adaptive_exptime else "pixel"
+        if preselection_method == "depth":
+
+            def slew_matrix(name, idx):
+                i, j = np.triu_indices(len(idx), 1)
+                matrix = np.zeros((len(idx), len(idx)))
+                matrix[i, j] = (
+                    missions_by_name[name]
+                    .slew.time(
+                        target_coords[name][idx[i]],
+                        target_coords[name][idx[j]],
+                        rolls[name][idx[i]],
+                        rolls[name][idx[j]],
+                    )
+                    .to_value(u.s)
+                )
+                return matrix + matrix.T
+
+            missions_by_name = {mission.name: mission for mission in network}
+            selected, preselection_diag = preselect_depth(
+                footprints,
+                observable_intervals,
+                slew_matrix,
+                exptime_pixel_s,
+                exptime_field_max_s,
+                {name: p.visit_exptime_min_s[0] for name, p in params.items()},
+                np.asarray(skymap_flat_full["PROB"], dtype=float),
+                {name: p.max_fields for name, p in params.items()},
+                visits,
+                cadence_s,
+            )
+            print(
+                f"Preselected {sum(map(len, selected.values()))} fields, "
+                f"{sum(preselection_diag['plan_fields'].values())} of them in a "
+                "greedy plan that detects a probability of "
+                f"{preselection_diag['plan_probability']:.4f}"
+            )
+            for name, good in selected.items():
+                n_fields[name] = len(good)
+                target_coords[name] = target_coords[name][good]
+                rolls[name] = rolls[name][good]
+                footprints[name] = footprints[name][good]
+                observable_intervals[name] = observable_intervals[name][good]
+                field_ids[name] = field_ids[name][good]
+                exptime_field_max_s[name] = exptime_field_max_s[name][good]
+        elif preselection_method == "tile":
             # use the same "tile" approach as the default `schedule`
             for mission in network:
                 # Never select a field with zero probability.
@@ -821,6 +985,10 @@ def schedule_network(
                     good
                 ]
                 field_ids[mission.name] = field_ids[mission.name][good]
+                if adaptive_exptime:
+                    exptime_field_max_s[mission.name] = exptime_field_max_s[
+                        mission.name
+                    ][good]
         else:
             pix_prob = np.asarray(skymap_flat_full["PROB"])
             fps = {
@@ -856,6 +1024,10 @@ def schedule_network(
                     good
                 ]
                 field_ids[mission.name] = field_ids[mission.name][good]
+                if adaptive_exptime:
+                    exptime_field_max_s[mission.name] = exptime_field_max_s[
+                        mission.name
+                    ][good]
         for mission in network:
             # save the candidates footprint for a later use
             if write_candidates is not None:
@@ -1013,22 +1185,41 @@ def schedule_network(
         # Scale of the objective given to the solver (see "adding objective").
         objective_scale = model.objective_scale = 1.0
         with status("assembling MILP model"):
-            pixel_vars = model.binary_vars(n_pixels_global)
+            if not adaptive_exptime:
+                pixel_vars = model.binary_vars(n_pixels_global)
 
             field_vars = {}
             time_field_visit_vars = {}
+            exptime_field_vars = {}  # adaptive exposure time only
+            exptime_field_min_s = {}
             for mission in network:
                 field_vars[mission.name] = model.binary_vars(n_fields[mission.name])
                 time_field_visit_vars[mission.name] = model.continuous_vars(
                     (n_fields[mission.name], visits),
                 )
+                if adaptive_exptime:
+                    exptime_field_min_s[mission.name] = useful_exptime_min(
+                        footprints_global[mission.name],
+                        exptime_pixel_s[mission.name][all_pixels_global],
+                        exptime_field_max_s[mission.name],
+                        params[mission.name].visit_exptime_min_s[0],
+                        np.asarray(skymap_flat_global["PROB"]),
+                    )
+                    exptime_field_vars[mission.name] = add_exptime_vars(
+                        model,
+                        field_vars[mission.name],
+                        exptime_field_min_s[mission.name],
+                        exptime_field_max_s[mission.name],
+                    )
 
             # Add constraints on observability windows for each field
             with status("adding field of regard constraints"):
                 for mission in network:
                     for time_visit_vars, exptime, intervals in zip(
                         time_field_visit_vars[mission.name],
-                        np.tile(
+                        np.tile(exptime_field_vars[mission.name][:, np.newaxis], visits)
+                        if adaptive_exptime
+                        else np.tile(
                             params[mission.name].visit_exptime_min_s,
                             (n_fields[mission.name], 1),
                         ),
@@ -1087,16 +1278,40 @@ def schedule_network(
                                 time_field_visit_vars[mission.name][:, 1:]
                                 - time_field_visit_vars[mission.name][:, :-1]
                             )
-                            >= np.multiply.outer(
-                                field_vars[mission.name],
-                                cadence_s
-                                + params[mission.name].mean_consecutive_exptime_s,
+                            >= (
+                                (
+                                    cadence_s * field_vars[mission.name]
+                                    + exptime_field_vars[mission.name]
+                                )[:, np.newaxis]
+                                if adaptive_exptime
+                                else np.multiply.outer(
+                                    field_vars[mission.name],
+                                    cadence_s
+                                    + params[mission.name].mean_consecutive_exptime_s,
+                                )
                             )
                         )
 
             with status("adding slew constraints"):
+                order_vars = {}  # adaptive exposure time only
                 for mission in network:
                     slew_i, slew_j = slew_indices[mission.name]
+                    if adaptive_exptime:
+                        windows = observable_intervals[mission.name]
+                        order_vars[mission.name] = add_slew_constraints(
+                            model,
+                            time_field_visit_vars[mission.name],
+                            field_vars[mission.name],
+                            exptime_field_vars[mission.name],
+                            exptime_field_max_s[mission.name],
+                            [iv[0, 0] for iv in windows],
+                            [iv[-1, 1] for iv in windows],
+                            slew_i,
+                            slew_j,
+                            slew_time_s[mission.name],
+                        )
+                        continue
+
                     # Zero or less unless both fields are observed, which relaxes
                     # the constraint away for any pair that is not.
                     both_observed = (
@@ -1120,14 +1335,13 @@ def schedule_network(
                     )
 
                     p, q = full_indices(visits)
-                    if not adaptive_exptime:
-                        rhs = _spacing(
-                            0.5
-                            * (
-                                params[mission.name].visit_exptime_min_s[p]
-                                + params[mission.name].visit_exptime_min_s[q]
-                            )
+                    rhs = _spacing(
+                        0.5
+                        * (
+                            params[mission.name].visit_exptime_min_s[p]
+                            + params[mission.name].visit_exptime_min_s[q]
                         )
+                    )
                     model.add_constraints_(
                         model.abs(
                             time_field_visit_vars[mission.name][
@@ -1141,17 +1355,48 @@ def schedule_network(
                     )
 
             with status("adding coverage constraints"):
-                coverage_rhs = []
-                for p in range(n_pixels_global):
-                    terms = [
-                        field_vars[mission.name][f_idx]
-                        for mission in network
-                        for f_idx in pixels_to_fields_map_global[mission.name][p]
-                    ]
-                    coverage_rhs.append(
-                        model.sum_vars_all_different(terms) if terms else 0
+                if adaptive_exptime:
+                    # One variable for each telescope that can detect the source
+                    # in a pixel; at most one of them counts.
+                    exptime_global_s = {
+                        name: exptime_s[all_pixels_global]
+                        for name, exptime_s in exptime_pixel_s.items()
+                    }
+                    depth_args = (
+                        model,
+                        footprints_global,
+                        field_vars,
+                        exptime_field_vars,
+                        exptime_field_max_s,
+                        exptime_global_s,
+                        np.asarray(skymap_flat_global["PROB"]),
                     )
-                model.add_constraints_(pixel_vars <= coverage_rhs)
+                    if appmag_dist:
+                        # The magnitude of the source is uncertain: pixels are
+                        # grouped by region, and `pixel_vars` are the weights of
+                        # the points of the detection curves.
+                        pixel_vars, detected_prob, curves = add_region_constraints(
+                            *depth_args
+                        )
+                        print(f"detection curves: {len(curves)}")
+                    else:
+                        (
+                            pixel_vars,
+                            detection_pixels,
+                            detection_missions,
+                        ) = add_depth_constraints(*depth_args)
+                else:
+                    coverage_rhs = []
+                    for p in range(n_pixels_global):
+                        terms = [
+                            field_vars[mission.name][f_idx]
+                            for mission in network
+                            for f_idx in pixels_to_fields_map_global[mission.name][p]
+                        ]
+                        coverage_rhs.append(
+                            model.sum_vars_all_different(terms) if terms else 0
+                        )
+                    model.add_constraints_(pixel_vars <= coverage_rhs)
             # pixel_vars[p] = 1 iff at least one field of one mission observes it (pixel p)
             # pixel_vars[p] is a binary var so multiple missions can have filed_vars[m][f] = 1 on the same pix
             # but its probab will be counted only once -> if only pixel was observed once problem bc
@@ -1165,12 +1410,16 @@ def schedule_network(
                         # counting the slews and the windows of the fields.
                         intervals = observable_intervals[mission.name]
                         slews = slew_time_s[mission.name]
+                        begin_s = np.asarray([iv[:, 0].min() for iv in intervals])
+                        end_s = np.asarray([iv[:, 1].max() for iv in intervals])
+                        slew_min_s = slews.min() if len(slews) > 0 else 0.0
+                        visit_exptimes_s = params[mission.name].visit_exptime_min_s
+                        if adaptive_exptime and n_fields[mission.name] > 0:
+                            visit_exptimes_s = np.full(
+                                visits, exptime_field_min_s[mission.name].min()
+                            )
                         cuts = find_capacity_cuts(
-                            np.asarray([iv[:, 0].min() for iv in intervals]),
-                            np.asarray([iv[:, 1].max() for iv in intervals]),
-                            params[mission.name].visit_exptime_min_s,
-                            slews.min() if len(slews) > 0 else 0.0,
-                            cadence_s,
+                            begin_s, end_s, visit_exptimes_s, slew_min_s, cadence_s
                         )
                         for fields, most in cuts:
                             model.add_user_cut_constraint(
@@ -1180,6 +1429,28 @@ def schedule_network(
                                 <= most
                             )
                         n_capacity_cuts[mission.name] = len(cuts)
+                        if adaptive_exptime:
+                            # The same with the exposure time of each field.
+                            energy = energy_cuts(
+                                begin_s,
+                                end_s,
+                                exptime_field_min_s[mission.name],
+                                exptime_field_max_s[mission.name],
+                                slew_min_s,
+                                visits,
+                                cadence_s,
+                            )
+                            for on_exptime, on_field, bound in zip(*energy):
+                                j = np.flatnonzero(on_exptime)
+                                model.add_user_cut_constraint(
+                                    model.scal_prod(
+                                        list(exptime_field_vars[mission.name][j])
+                                        + list(field_vars[mission.name][j]),
+                                        on_exptime[j].tolist() + on_field[j].tolist(),
+                                    )
+                                    <= float(bound)
+                                )
+                            n_capacity_cuts[mission.name] += len(energy[2])
                     else:
                         model.add_user_cut_constraint(
                             model.sum_vars_all_different(field_vars[mission.name])
@@ -1211,6 +1482,8 @@ def schedule_network(
                 if cutoff is not None:
                     # The cutoff is a probability, the solver's bound is scaled.
                     model._lower_cutoff._cutoff = cutoff * objective_scale
+                if adaptive_exptime:
+                    prob = detected_prob if appmag_dist else prob[detection_pixels]
                 model.maximize(
                     model.scal_prod_vars_all_different(
                         pixel_vars, objective_scale * prob
@@ -1230,21 +1503,97 @@ def schedule_network(
                     Path(write_model.name).parent.mkdir(parents=True, exist_ok=True)
                     model.to_stream(write_model)
 
-                # Observing nothing is always feasible: give it as a MIP start
-                # so that the solver has an incumbent from the start. Only the
-                # field and pixel variables are set; CPLEX completes the rest
-                # (observation times, interval choices).
-                empty_start = model.new_solution()
-                for var in pixel_vars:
-                    empty_start.add_var_value(var, 0)
-                for mission in network:
-                    for var in field_vars[mission.name]:
+                if adaptive_exptime:
+                    # With a variable exposure time, the solver needs long to
+                    # find good plans by itself: start from a greedy plan.
+                    slew_matrix_s = {}
+                    for mission in network:
+                        slew_i, slew_j = slew_indices[mission.name]
+                        matrix = np.zeros((n_fields[mission.name],) * 2)
+                        matrix[slew_i, slew_j] = slew_time_s[mission.name]
+                        slew_matrix_s[mission.name] = matrix + matrix.T
+                    plan_exptimes, plan_times, plan_prob = greedy_plan(
+                        footprints_global,
+                        observable_intervals,
+                        slew_matrix_s,
+                        exptime_global_s,
+                        exptime_field_max_s,
+                        {k: p.visit_exptime_min_s[0] for k, p in params.items()},
+                        np.asarray(skymap_flat_global["PROB"], dtype=float),
+                        visits,
+                        cadence_s,
+                    )
+                    print("greedy plan:", plan_prob)
+                    start = model.new_solution()
+                    for name, exptimes in plan_exptimes.items():
+                        # Any time in the windows suits a field that is not
+                        # observed. The plan must be complete: CPLEX can fail to
+                        # work out missing values, and then ignores the plan.
+                        centers = np.where(
+                            exptimes[:, np.newaxis] > 0,
+                            plan_times[name],
+                            np.reshape(
+                                [iv[0, 0] for iv in observable_intervals[name]], (-1, 1)
+                            ),
+                        )
+                        for variables, values in [
+                            (field_vars[name], exptimes > 0),
+                            (exptime_field_vars[name], exptimes),
+                            (time_field_visit_vars[name].ravel(), centers.ravel()),
+                        ]:
+                            for var, value in zip(variables, values):
+                                start.add_var_value(var, float(value))
+                        for var, first, second in order_vars[name]:
+                            start.add_var_value(
+                                var, float(centers[first] > centers[second])
+                            )
+                    if appmag_dist:
+                        counted, weights = region_start(
+                            curves, detected_prob, plan_exptimes
+                        )
+                        for curve, value in zip(curves, counted):
+                            start.add_var_value(curve[3], float(value))
+                        for var, value in zip(pixel_vars, weights):
+                            start.add_var_value(var, float(value))
+                    else:
+                        # Count each pixel for the first telescope that detects it.
+                        counted = np.zeros(n_pixels_global, dtype=bool)
+                        detected_by = {
+                            name: detected_pixels(
+                                {name: footprints_global[name]},
+                                plan_exptimes,
+                                exptime_global_s,
+                                n_pixels_global,
+                            )
+                            for name in footprints_global
+                        }
+                        for var, pixel, name in zip(
+                            pixel_vars, detection_pixels, detection_missions
+                        ):
+                            value = detected_by[name][pixel] and not counted[pixel]
+                            counted[pixel] |= value
+                            start.add_var_value(var, float(value))
+                    model.add_mip_start(
+                        start,
+                        effort_level=EffortLevel.SolveMIP,
+                        write_level=WriteLevel.AllVars,
+                    )
+                else:
+                    # Observing nothing is always feasible: give it as a MIP start
+                    # so that the solver has an incumbent from the start. Only the
+                    # field and pixel variables are set; CPLEX completes the rest
+                    # (observation times, interval choices).
+                    empty_start = model.new_solution()
+                    for var in pixel_vars:
                         empty_start.add_var_value(var, 0)
-                model.add_mip_start(
-                    empty_start,
-                    effort_level=EffortLevel.SolveMIP,
-                    write_level=WriteLevel.DiscreteVars,
-                )
+                    for mission in network:
+                        for var in field_vars[mission.name]:
+                            empty_start.add_var_value(var, 0)
+                    model.add_mip_start(
+                        empty_start,
+                        effort_level=EffortLevel.SolveMIP,
+                        write_level=WriteLevel.DiscreteVars,
+                    )
 
                 solution = model.solve()
 
@@ -1254,9 +1603,29 @@ def schedule_network(
                         model.solve_details.status,
                     )
                 else:
-                    print(
-                        "objective:", solution.get_objective_value() / objective_scale
-                    )
+                    plan_probability = solution.get_objective_value() / objective_scale
+                    if adaptive_exptime:
+                        # A solver that stops early can leave out pixels that its
+                        # plan does detect.
+                        found = plan_efficiency(
+                            footprints_global,
+                            {
+                                name: solution.get_values(exptime_field_vars[name])
+                                * (solution.get_values(field_vars[name]) >= 0.5)
+                                for name in footprints_global
+                            },
+                            exptime_global_s,
+                            n_pixels_global,
+                            rtol=1e-6,
+                        )
+                        detected = float(
+                            np.asarray(skymap_flat_global["PROB"], dtype=float) @ found
+                        )
+                        # The detection curves are approximate; the pixels are not.
+                        plan_probability = (
+                            detected if appmag_dist else max(plan_probability, detected)
+                        )
+                    print("objective:", plan_probability)
                     for m in network:
                         vals = np.asarray(solution.get_values(field_vars[m.name]))
                         print(
@@ -1293,6 +1662,7 @@ def schedule_network(
                 "snr": snr,
                 "cutoff": cutoff,
                 "mip_emphasis": mip_emphasis,
+                "preselection_method": preselection_method,
                 "capacity_cuts": capacity_cuts,
                 "max_prob": max_prob,
                 "max_area": max_area,
@@ -1301,7 +1671,7 @@ def schedule_network(
             # it cannot be mistaken for "nothing observable" (see also
             # meta["solution_status"]).
             if solution is not None:
-                objective_value = solution.get_objective_value() / objective_scale
+                objective_value = plan_probability
             elif has_model:
                 objective_value = np.nan
             else:
@@ -1328,6 +1698,9 @@ def schedule_network(
                     objective_value=objective_value,
                     model=model,
                     has_model=has_model,
+                    exptime_field_vars=(
+                        exptime_field_vars if adaptive_exptime else None
+                    ),
                     skygrid=params[mission.name].skygrid,
                     max_fields=params[mission.name].max_fields,
                     exptime_min=params[mission.name].exptime_min,
