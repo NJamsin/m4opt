@@ -8,6 +8,25 @@ Changes
 - Fix ``EigenAxisSlew.separation`` giving ``NaN`` for an exact 180° slew, and
   losing precision for slews near 0° or 180°.
 
+- Update vendored UVEX response files to version 20261208_v1.0.0.
+
+- Ensure that the diffuse galactic background model exactly matches Murthy
+  (2014) at the wavelengths of the GALEX NUV and FUV bands by fixing a typo.
+
+- Set the diffuse galactic background to zero at wavelengths less than the
+  GALEX FUV band, or greater than the GALEX NUV band, rather than
+  extrapolating.
+
+- Add ``SkyBackground.rubin_dark()``, the dark sky spectrum at zenith that
+  Rubin Observatory uses for the limiting magnitudes in SMTN-002, and use it as
+  the sky background for Rubin and ZTF. It covers 3000 to 11000 Å, while the
+  Kitt Peak spectra end at 6875 Å and do not cover the Rubin i, z, and y bands
+  or the ZTF i band.
+
+- Add airglow to the UVEX background model.
+
+- Drop wheel builds for macOS x86_64.
+
 4.0.1 (2026-11-13)
 ==================
 
