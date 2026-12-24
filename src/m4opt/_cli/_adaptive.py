@@ -239,7 +239,8 @@ def exptime_quantiles(
         exptime_s = exptime_oir_ccd(
             snr,
             source[:, np.newaxis] * 10 ** (-0.4 * appmag),
-            background[:, np.newaxis],
+            # One value for all directions if the background is constant.
+            np.atleast_1d(background)[:, np.newaxis],
             detector.dark_noise,
             detector.read_noise,
             detector.npix,

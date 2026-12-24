@@ -64,7 +64,8 @@ tca = Mission(
         plate_scale=(1.85 * u.deg / 2048) ** 2, # computed from the registered FOV considering the camera resolution
         read_noise=10,
         dark_noise=0.039 * u.Hz,
-        gain=3.06,
+        # Count rates are already in electrons (measured gain: 3.06 e-/ADU)
+        gain=1,
         background=SkyBackground.medium() + ZodiacalBackground(),
         bandpasses={
             band: bandpass_from_svo(f"SLOAN/SDSS.{band}prime_filter") for band in "griz"
