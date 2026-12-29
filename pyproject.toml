@@ -157,6 +157,8 @@ ignore-words-list = """
     ser,
     ToO,
     ToOs,
+    tre,
+    objets
 """
 
 # Currently, free-threaded builds do not support the Python Limited API.
