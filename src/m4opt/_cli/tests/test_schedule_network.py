@@ -58,6 +58,37 @@ def test_schedule_network_writes_a_schedule_for_each_mission(
         assert table.meta["args"]["mission"] == name
 
 
+@pytest.mark.parametrize(
+    ["delay", "deadline", "negligible"],
+    [["1100min", "1165min", True], ["0h", "24h", False]],
+)
+def test_warning_if_the_plan_has_a_negligible_probability(
+    tmp_path, fits_path, run_cli, recwarn, delay, deadline, negligible
+):
+    """During the first window, the source is not observable by ZTF nor Rubin."""
+    result = run_cli(
+        app,
+        "schedule-network",
+        fits_path,
+        tmp_path / "schedule",
+        "--network=ground",
+        "--skygrid=sinusoidal",
+        "--nside=32",
+        f"--delay={delay}",
+        f"--deadline={deadline}",
+        "--time-step=10min",
+        "--exptime-min=60s",
+        "--max-fields=5",
+        "--timelimit=15s",
+        "--no-appmag-dist",
+    )
+
+    assert result.exit_code == 0
+    objective = QTable.read(tmp_path / "schedule_rubin.ecsv").meta["objective_value"]
+    assert (objective < 1e-3) == negligible
+    assert any("almost useless" in str(w.message) for w in recwarn) == negligible
+
+
 def test_schedule_network_is_registered(run_cli):
     result = run_cli(app, "schedule-network", "--help")
 

@@ -62,6 +62,10 @@ Implementation of a multiple missions scheduler using a network class.
 """
 
 
+# Warn about a plan that observes fields for less than this probability.
+NEGLIGIBLE_PROBABILITY = 1e-3
+
+
 # Helper class/functions to have different configurations for each mission of the network
 class PerMission:
     """Helper class: can overwrite an option via a config file."""
@@ -228,12 +232,6 @@ def build_mission_table(
     # per mission table
     idx = np.flatnonzero(field_values)
     n_obs = idx.size * visits
-    print(
-        "visit_exptime_min_s:",
-        type(visit_exptime_min_s),
-        getattr(visit_exptime_min_s, "shape", None),
-        visit_exptime_min_s,
-    )
     table = QTable(
         {
             "action": np.full(n_obs, "observe"),
@@ -1687,3 +1685,13 @@ def schedule_network(
                     format="ascii.ecsv",
                     overwrite=True,
                 )
+
+    n_observations = sum(
+        np.count_nonzero(table["action"] == "observe") for table in tables.values()
+    )
+    if n_observations > 0 and objective_value < NEGLIGIBLE_PROBABILITY:
+        warnings.warn(
+            f"The plan is almost useless: {n_observations} observations for a "
+            f"total probability of {objective_value:.1e}. Most of the sky map is "
+            "probably not observable, or the source is too faint."
+        )
