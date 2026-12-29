@@ -13,9 +13,9 @@ import synphot
 from astropy import units as u
 from astropy.coordinates import Distance, EarthLocation, SkyCoord
 from astropy.time import Time
-from click import UsageError
 from ligo.skymap import distance
 from scipy import stats
+from typer._click.exceptions import UsageError
 
 from ..milp import Model
 from ..missions import Mission

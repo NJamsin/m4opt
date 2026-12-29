@@ -15,12 +15,12 @@ from astropy.coordinates import ICRS, SkyCoord
 from astropy.table import QTable, vstack
 from astropy.time import Time
 from astropy_healpix import HEALPix
-from click import UsageError
 from docplex.mp.constants import EffortLevel, WriteLevel
 from docplex.mp.progress import ProgressData, ProgressDataRecorder
 from ligo.skymap.bayestar import rasterize
 from ligo.skymap.io import read_sky_map
 from pydantic import TypeAdapter
+from typer._click.exceptions import UsageError
 
 from m4opt import __version__
 from m4opt import networks as net

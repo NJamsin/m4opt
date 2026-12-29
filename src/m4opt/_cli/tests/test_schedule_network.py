@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from astropy import units as u
 from astropy.table import QTable
-from click import UsageError
+from typer._click.exceptions import UsageError
 
 from ... import networks
 from .. import app
